@@ -25,7 +25,8 @@ RSpec.describe('v4 separate pinned pool roles', :integration,
   before do
     V4IntegrationHelper.ensure_test_database!
     config = V4IntegrationHelper.establish_default_connection!(tmp_dir: tmp_dir)
-    V4IntegrationHelper.register_reading_role!(config) if reading_role
+    # The replica's config differs from the primary's (replica: true), so the examples can tell which one a pool got
+    V4IntegrationHelper.register_reading_role!(config.transform_keys(&:to_s).merge('replica' => true)) if reading_role
 
     Apartment.configure do |c|
       c.tenant_strategy = V4IntegrationHelper.tenant_strategy
@@ -91,6 +92,8 @@ RSpec.describe('v4 separate pinned pool roles', :integration,
     expect(reading).to(be_a(ActiveRecord::ConnectionAdapters::ConnectionPool))
     expect(reading).not_to(equal(pool_for(:writing)))
     expect(reading.db_config.name).to(eq('primary_reading'))
+    expect(reading.db_config.configuration_hash).to(include(replica: true))
+    expect(pool_for(:writing).db_config.configuration_hash).not_to(include(:replica))
   end
 
   it "pins the :reading pool to the default tenant's search path",
@@ -104,7 +107,9 @@ RSpec.describe('v4 separate pinned pool roles', :integration,
 
     it "still gives each role its own connection's config" do
       expect(pool_for(:writing).db_config.name).to(eq('primary'))
+      expect(pool_for(:writing).db_config.configuration_hash).not_to(include(:replica))
       expect(pool_for(:reading).db_config.name).to(eq('primary_reading'))
+      expect(pool_for(:reading).db_config.configuration_hash).to(include(replica: true))
     end
   end
 
