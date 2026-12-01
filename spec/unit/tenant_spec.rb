@@ -122,6 +122,57 @@ RSpec.describe(Apartment::Tenant) do
       expect(Apartment::Current.previous_tenant).to(be_nil)
     end
 
+    it 'skip the exit callbacks when a :before callback raises on the way in, since the tenant never changed' do
+      inside = false
+      callback_adapter_class.set_callback(:switch, :before) do
+        raise('callback failed') if Apartment::Current.tenant == 'base'
+      end
+
+      expect { described_class.switch('tenant1') { inside = true } }.to(raise_error(RuntimeError, 'callback failed'))
+      expect(log).to(eq([[:before, 'base']]))
+      expect(inside).to(be(false))
+      expect(Apartment::Current.tenant).to(eq('base'))
+    end
+
+    it 'run the exit callbacks when an :after callback raises once the tenant has changed' do
+      callback_adapter_class.set_callback(:switch, :after) do
+        raise('callback failed') if Apartment::Current.tenant == 'tenant1'
+      end
+
+      expect { described_class.switch('tenant1') { nil } }.to(raise_error(RuntimeError, 'callback failed'))
+      # :after callbacks run last-registered first, so the raising one stops the entry before the logging one
+      expect(log).to(eq([[:before, 'base'], [:before, 'tenant1'], [:after, 'base']]))
+      expect(Apartment::Current.tenant).to(eq('base'))
+    end
+
+    # The Rails executor resets Apartment::Current at the end of each request and job.
+    describe 'on a reset of Apartment::Current' do
+      it 'run, leaving the tenant' do
+        Apartment::Current.reset
+
+        expect(log).to(eq([[:before, 'base'], [:after, nil]]))
+        expect(Apartment::Current.tenant).to(be_nil)
+      end
+
+      it 'do not run when no tenant is set' do
+        Apartment::Current.tenant = nil
+        Apartment::Current.reset
+
+        expect(log).to(be_empty)
+      end
+
+      it 'report a raising callback and still clear every attribute' do
+        callback_adapter_class.set_callback(:switch, :before) { raise('callback failed') }
+        allow(ActiveSupport.error_reporter).to(receive(:report))
+        Apartment::Current.tenant_override = true
+
+        expect { Apartment::Current.reset }.not_to(raise_error)
+        expect(ActiveSupport.error_reporter).to(have_received(:report)
+          .with(an_instance_of(RuntimeError), handled: true, source: 'apartment'))
+        expect(Apartment::Current.attributes.compact).to(be_empty)
+      end
+    end
+
     it 'run callbacks set on AbstractAdapter itself' do
       entries = log
       # README's registration, on the base class itself; reset in the ensure below.
@@ -134,11 +185,11 @@ RSpec.describe(Apartment::Tenant) do
       Apartment::Adapters::AbstractAdapter.reset_callbacks(:switch)
     end
 
-    it 'leave the adapter alone when no :switch callback is set' do
+    it 'never resolve the adapter when no :switch callback is set' do
       callback_adapter_class.reset_callbacks(:switch)
-      Apartment.adapter = mock_adapter
+      expect(Apartment).not_to(receive(:adapter))
 
-      expect { described_class.switch('tenant1') { nil } }.not_to(raise_error)
+      described_class.switch('tenant1') { nil }
     end
   end
 

@@ -14,5 +14,9 @@ module Apartment
   # assign the specific attributes you mean to clear.
   class Current < ActiveSupport::CurrentAttributes
     attribute :tenant, :previous_tenant, :migrating, :tenant_override
+
+    # A reset leaves the tenant too, so the adapter's :switch callbacks run
+    # (see Tenant.leave_tenant_on_reset).
+    before_reset { Apartment::Tenant.send(:leave_tenant_on_reset) }
   end
 end

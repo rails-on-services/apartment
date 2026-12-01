@@ -15,10 +15,13 @@ module Apartment
         guard_default_tenant_switch!(tenant)
 
         previous = Current.tenant
+        callbacks = switch_callbacks?
+        entered = false
         begin
-          run_switch_callbacks do
+          run_switch_callbacks(callbacks) do
             Current.tenant = tenant
             Current.previous_tenant = previous
+            entered = true
           end
           if tagged_logging?
             Rails.logger.tagged("tenant=#{tenant}", &block)
@@ -26,13 +29,13 @@ module Apartment
             yield
           end
         ensure
-          restore_tenant(previous)
+          restore_tenant(previous, callbacks: callbacks && entered)
         end
       end
 
       # Direct switch without block. Discouraged — prefer switch with block.
       def switch!(tenant)
-        run_switch_callbacks do
+        run_switch_callbacks(switch_callbacks?) do
           Current.previous_tenant = Current.tenant
           Current.tenant = tenant
         end
@@ -151,14 +154,17 @@ module Apartment
         return yield if Current.tenant.to_s == default.to_s
 
         previous = Current.tenant
+        callbacks = switch_callbacks?
+        entered = false
         begin
-          run_switch_callbacks do
+          run_switch_callbacks(callbacks) do
             Current.tenant = default
             Current.previous_tenant = previous
+            entered = true
           end
           yield
         ensure
-          restore_tenant(previous)
+          restore_tenant(previous, callbacks: callbacks && entered)
         end
       end
 
@@ -396,14 +402,33 @@ module Apartment
               'String or Symbol')
       end
 
+      # Leaves the tenant when Apartment::Current is reset (the Rails executor at
+      # the end of each request or job, a suite's after hook), so the :switch
+      # callbacks run there too and context a callback loaded (Time.zone, a
+      # thread local) cannot outlive its tenant. Runs before the reset, with a
+      # tenant set: a :before callback sees the tenant being left, an :after
+      # callback none. A raising callback is reported, not raised, so the reset
+      # still clears every attribute at the execution boundary.
+      def leave_tenant_on_reset
+        return if Current.tenant.nil? || !switch_callbacks?
+
+        run_switch_callbacks(true) do
+          Current.tenant = nil
+          Current.previous_tenant = nil
+        end
+      rescue StandardError => e
+        ActiveSupport.error_reporter.report(e, handled: true, source: 'apartment')
+      end
+
       # Runs the adapter's :switch callbacks around a change of tenant, as v3's
       # adapter switch! did, so `AbstractAdapter.set_callback(:switch, ...)` fires
       # on entering a tenant and on leaving it: a :before callback sees the tenant
-      # being left, an :after callback the tenant entered. The adapter is resolved
-      # only when a :switch callback is set, so a switch without any stays a plain
-      # CurrentAttributes assignment.
-      def run_switch_callbacks(&)
-        return yield unless switch_callbacks?
+      # being left, an :after callback the tenant entered. +callbacks+ is
+      # switch_callbacks?, decided once on entering a block and passed to its
+      # restore, so a switch without any callback stays a plain CurrentAttributes
+      # assignment and never resolves the adapter.
+      def run_switch_callbacks(callbacks, &)
+        return yield unless callbacks
 
         adapter.run_callbacks(:switch, &)
       end
@@ -422,9 +447,11 @@ module Apartment
 
       # Leaves the tenant on the way out of a block switch. The assignment is
       # repeated after the callbacks so a raising callback cannot leave the
-      # block's tenant in place.
-      def restore_tenant(previous)
-        run_switch_callbacks do
+      # block's tenant in place. +callbacks+ is false when entering never
+      # completed (a :before callback raised): the tenant never changed, so
+      # there is nothing to leave.
+      def restore_tenant(previous, callbacks:)
+        run_switch_callbacks(callbacks) do
           Current.tenant = previous
           Current.previous_tenant = nil
         end
