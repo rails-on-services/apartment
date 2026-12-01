@@ -337,14 +337,28 @@ jobs:
       # retries so a bad mirror fails instead of blocking; update keeps its output so
       # there is something to read; and the step is capped well above the ~15s the
       # install actually takes.
+      #
+      # PgBouncer comes from the PostgreSQL apt repository (PGDG), not Ubuntu's archive.
+      # An Ubuntu release freezes its PgBouncer (26.04 ships 1.25.1), so a tripwire for
+      # "PgBouncer changed underneath us" would never see a new PgBouncer. PGDG carries
+      # the current release. If PGDG has no suite for a new runner image yet, apt-get
+      # update fails on the missing Release file, so the step goes red rather than
+      # quietly installing Ubuntu's copy.
       - name: Install PgBouncer
         timeout-minutes: 5
         env:
           DEBIAN_FRONTEND: noninteractive
           APT_OPTS: -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15
         run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsS --retry 3 --max-time 30 -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update $APT_OPTS
           sudo apt-get install -y -qq $APT_OPTS pgbouncer
+          apt-cache policy pgbouncer | head -3 # shows which repository the package came from
           pgbouncer --version
           # track_extra_parameters arrived in PgBouncer 1.20. Below that the safe
           # configuration cannot even be expressed, so fail loudly rather than
