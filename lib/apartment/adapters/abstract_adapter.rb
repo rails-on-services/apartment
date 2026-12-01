@@ -770,20 +770,25 @@ module Apartment
       end
 
       # Separate-pool path. The model keeps the pool it always got, for the
-      # current (:writing) role, and gets one more for every other role its
-      # inherited connection has a pool for, such as the :reading role of an app
-      # that routes reads with connects_to. Rails looks a model's pool up by
-      # role, so without these a pinned read inside connected_to(role: :reading)
-      # raised ActiveRecord::ConnectionNotDefined. Each one is built from that
-      # role's own config (the replica, for :reading), pinned to the default
-      # tenant like the :writing pool.
+      # writing role, and gets one more for every other role its inherited
+      # connection has a pool for, such as the :reading role of an app that
+      # routes reads with connects_to. Rails looks a model's pool up by role, so
+      # without these a pinned read inside connected_to(role: :reading) raised
+      # ActiveRecord::ConnectionNotDefined. Each one is built from that role's
+      # own config (the replica, for :reading), pinned to the default tenant like
+      # the writing pool.
+      #
+      # The base config is registered under the writing role explicitly, not the
+      # current one: in development a model is loaded lazily, possibly inside the
+      # connected_to(role: :reading) block Rails opens for a GET, and :reading
+      # would then get the primary's config.
       def establish_pinned_connections(klass)
         handler = ActiveRecord::Base.connection_handler
         inherited = klass.connection_specification_name
-        established_role = ActiveRecord::Base.current_role
-        klass.establish_connection(pinned_model_config)
+        writing_role = ActiveRecord.writing_role
+        ActiveRecord::Base.connected_to(role: writing_role) { klass.establish_connection(pinned_model_config) }
 
-        other_roles = handler.connection_pool_list(:all).map(&:role).uniq - [established_role]
+        other_roles = handler.connection_pool_list(:all).map(&:role).uniq - [writing_role]
         other_roles.each do |role|
           pool = handler.retrieve_connection_pool(inherited, role: role, shard: ActiveRecord::Base.default_shard)
           establish_pinned_role_connection(klass, role, pool.db_config) if pool
