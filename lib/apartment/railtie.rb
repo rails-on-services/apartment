@@ -142,22 +142,29 @@ module Apartment
     # hook. The primary is the configuration named "primary" or, failing that,
     # the first one (Rails' own rule), so a database named anything else is
     # still found. Rake invokes apartment:migrate once per process, so running
-    # both tasks migrates the tenants once.
+    # both tasks migrates the tenants once. An app that loads the gem but never
+    # calls Apartment.configure has no tenants to migrate.
     #
-    # configs_for and task_defined? are pure config/rake lookups — no DB
-    # connection is made, so no rescue is needed. Class method for testability.
+    # The names come from database.yml, as in Rails' databases.rake, which
+    # defines db:migrate:NAME from the same source: rake_tasks blocks run before
+    # the active_record.initialize_database initializer, so
+    # ActiveRecord::Base.configurations is still empty here. Reading the YAML
+    # makes no DB connection. Class method for testability.
     def self.enhance_migrate_tasks!
       ['db:migrate', primary_migrate_task_name].compact.each do |task_name|
         next unless Rake::Task.task_defined?(task_name)
 
         Rake::Task[task_name].enhance do
+          next unless Apartment.config
+
           Rake::Task['apartment:migrate'].invoke if Rake::Task.task_defined?('apartment:migrate')
         end
       end
     end
 
     def self.primary_migrate_task_name
-      configs = ActiveRecord::Base.configurations.configs_for(env_name: Rails.env)
+      databases = ActiveRecord::Tasks::DatabaseTasks.setup_initial_database_yaml
+      configs = ActiveRecord::DatabaseConfigurations.new(databases).configs_for(env_name: Rails.env)
       primary = configs.find { |c| c.name == 'primary' } || configs.first
       "db:migrate:#{primary.name}" if primary
     end

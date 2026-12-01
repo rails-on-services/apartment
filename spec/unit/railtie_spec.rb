@@ -159,16 +159,16 @@ if railtie_loaded
 
       before do
         allow(Rails).to(receive(:env).and_return(ActiveSupport::StringInquirer.new('test')))
+        allow(Apartment).to(receive(:config).and_return(instance_double(Apartment::Config)))
         Rake::Task.define_task('apartment:migrate') { migrated << :tenants }
       end
 
-      # The hook reads only each database configuration's name.
+      # The hook reads the database names from database.yml, as Rails' databases.rake does when it defines
+      # db:migrate:NAME: rake_tasks blocks run before ActiveRecord::Base.configurations is loaded.
       def stub_databases(*names)
-        db_config = Data.define(:name)
-        configs = names.map { |name| db_config.new(name:) }
-        configurations = double('configurations')
-        allow(configurations).to(receive(:configs_for).with(env_name: 'test').and_return(configs))
-        allow(ActiveRecord::Base).to(receive(:configurations).and_return(configurations))
+        databases = names.index_with { |name| { 'adapter' => 'sqlite3', 'database' => "#{name}.sqlite3" } }
+        allow(ActiveRecord::Tasks::DatabaseTasks).to(receive(:setup_initial_database_yaml)
+          .and_return('test' => databases))
       end
 
       def define_migrate_tasks(*names)
@@ -217,6 +217,29 @@ if railtie_loaded
         Rake::Task['db:migrate:primary'].invoke
 
         expect(migrated.count(:tenants)).to(eq(1))
+      end
+
+      # As in a real `rake` run, where load_tasks comes before the active_record.initialize_database initializer
+      it 'finds the primary while ActiveRecord::Base.configurations is still empty' do
+        stub_databases('primary', 'animals')
+        allow(ActiveRecord::Base).to(receive(:configurations).and_return(ActiveRecord::DatabaseConfigurations.new({})))
+        define_migrate_tasks('db:migrate:primary')
+
+        Apartment::Railtie.enhance_migrate_tasks!
+        Rake::Task['db:migrate:primary'].invoke
+
+        expect(migrated).to(eq(['db:migrate:primary', :tenants]))
+      end
+
+      it 'leaves the tenants alone in an app that never configured Apartment' do
+        stub_databases('db_master')
+        define_migrate_tasks('db:migrate')
+        allow(Apartment).to(receive(:config).and_return(nil))
+
+        Apartment::Railtie.enhance_migrate_tasks!
+
+        expect { Rake::Task['db:migrate'].invoke }.not_to(raise_error)
+        expect(migrated).to(eq(['db:migrate']))
       end
 
       it 'hooks nothing that is not defined' do
