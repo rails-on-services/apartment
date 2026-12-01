@@ -88,10 +88,10 @@ establishment-`SET` qualification.
 **And the consequence is worse than pinning.** Under PgBouncer transaction mode the residual
 `SET` does not pin — it *leaks*: tenants multiplexed onto one backend see whichever
 `search_path` was set last, silently. Safe configurations are `session` mode, or PG 18+ with
-PgBouncer's `track_extra_parameters = IntervalStyle,search_path`; on PG ≤ 17 transaction mode
+PgBouncer tracking `search_path` (the default from 1.26; `track_extra_parameters = IntervalStyle,search_path` before that); on PG ≤ 17 transaction mode
 cannot be made safe at all. Issue #438 proposed closing the gap with the libpq `options`
 parameter; the [W4 spike](w4-pgbouncer-libpq-spike.md) showed that approach is **dominated**
-(PgBouncer rejects the `options` startup packet unless the `track_extra_parameters` fix that
+(PgBouncer 1.25 and older reject the `options` startup packet unless the `track_extra_parameters` fix that
 makes it redundant is already in place) and it should not be built. User-facing guidance:
 [`docs/connection-poolers.md`](../connection-poolers.md).
 

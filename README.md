@@ -355,9 +355,7 @@ Platform notes: parallel migrations use threads. On macOS, libpq has known fork-
 > [!WARNING]
 > With the PostgreSQL `:schema` strategy, **PgBouncer in `transaction` pooling mode can
 > silently serve one tenant another tenant's data.** No error is raised — queries return the
-> wrong tenant's rows. It is safe only on **PostgreSQL 18+** with
-> `track_extra_parameters = IntervalStyle,search_path`; on PostgreSQL 17 and older,
-> transaction mode cannot be made safe and you must use `session` mode.
+> wrong tenant's rows. It is safe only on **PostgreSQL 18+** with `search_path` tracked: PgBouncer 1.26 and newer track it by default, and older versions need `track_extra_parameters = IntervalStyle,search_path`. Through PgBouncer 1.26.1, tenants whose names differ only in letter case are unsafe even then. On PostgreSQL 17 and older, transaction mode cannot be made safe and you must use `session` mode.
 
 Tenant isolation under `:schema` rests on `search_path`, which is session-scoped state.
 Transaction-mode pooling hands a different backend to each transaction, so a `search_path`
@@ -365,8 +363,7 @@ set by one client is not guaranteed to be the one in effect for the next query. 
 v3 and v4 alike; v4 reduces the number of `SET search_path` statements to one per connection
 but does not eliminate them, and one is enough.
 
-**Which pooler to use:** PgBouncer on **PostgreSQL 18+** with
-`track_extra_parameters = IntervalStyle,search_path` is the only setup that safely multiplexes
+**Which pooler to use:** PgBouncer on **PostgreSQL 18+** with `search_path` tracked (the default from PgBouncer 1.26; set `track_extra_parameters = IntervalStyle,search_path` to cover older versions) is the only setup that safely multiplexes
 a schema-per-tenant app — and it needs no changes to Apartment or your application. **RDS Proxy
 is safe but reduces no connections**: a Rails app pins on it *with or without Apartment* (three
 unconditional `SET`s in `configure_connection`, plus the extended query protocol even at
