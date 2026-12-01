@@ -34,8 +34,19 @@ RSpec.describe(
 ) do
   include Rack::Test::Methods
 
+  # Rails.application, plus one signal for the after-first-write action: once
+  # the whole Rack stack (elevator included) has returned, push onto the
+  # request's queue so the streaming thread can run its query. A request
+  # without the queue passes through untouched.
   def app
-    Rails.application
+    rails = Rails.application
+    lambda do |env|
+      rails.call(env).tap { env[StreamingController::RETURNED_ENV_KEY]&.push(true) }
+    end
+  end
+
+  def stream_frames(response)
+    response.body.scan(/^data: (.+)$/).map { |(json)| JSON.parse(json) }
   end
 
   def test_tenants = %w[acme widgets]
@@ -112,6 +123,24 @@ RSpec.describe(
     end
   end
 
+  # The first write commits the response and the request thread returns up the
+  # Rack stack while the streaming thread keeps running. That thread shares the
+  # request's CurrentAttributes instance (share_with copies the execution state
+  # shallowly), so a tenant restored when the elevator's #call returns is
+  # restored for the stream too.
+  shared_examples 'keeps the tenant for queries after the first write' do
+    # rack-test defaults to HTTP/1.0, for which Live falls back to a buffered
+    # response that Rack::ETag drains at return; HTTP/1.1 gets a real stream.
+    it 'queries acme after the request thread has returned' do
+      header 'Host', 'acme.example.com'
+      get '/stream_after_first_write', {},
+          { 'SERVER_PROTOCOL' => 'HTTP/1.1', 'HTTP_VERSION' => 'HTTP/1.1',
+            StreamingController::RETURNED_ENV_KEY => Queue.new }
+      expect(last_response).to(be_ok)
+      expect(stream_frames(last_response).last).to(eq('tenant' => 'acme', 'user_count' => 3))
+    end
+  end
+
   context 'under :thread isolation' do
     around do |example|
       original = ActiveSupport::IsolatedExecutionState.isolation_level
@@ -122,6 +151,7 @@ RSpec.describe(
     end
 
     it_behaves_like 'propagates tenant into the Live stream'
+    it_behaves_like 'keeps the tenant for queries after the first write'
   end
 
   context 'under :fiber isolation' do
@@ -134,6 +164,7 @@ RSpec.describe(
     end
 
     it_behaves_like 'propagates tenant into the Live stream'
+    it_behaves_like 'keeps the tenant for queries after the first write'
 
     it '(negative control) reproduces the leak when the patch is bypassed' do
       # Temporarily replace the patch's #process with a pass-through. Rails'

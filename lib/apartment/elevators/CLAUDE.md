@@ -27,7 +27,7 @@ elevators/
 
 ### Rack Middleware Pattern
 
-All elevators are Rack middleware that intercept requests, extract tenant identifier, switch context, invoke next middleware, and ensure cleanup. See `generic.rb` for base implementation.
+All elevators are Rack middleware that intercept requests, extract tenant identifier, switch context, invoke next middleware, and restore the previous tenant when Rack closes the response body (or at once, if the app raises). The tenant outlives `call` because a streamed body runs after the stack returns. See `generic.rb` for base implementation.
 
 ### v4 Constructor Pattern
 

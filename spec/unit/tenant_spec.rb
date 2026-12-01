@@ -67,6 +67,55 @@ RSpec.describe(Apartment::Tenant) do
     end
   end
 
+  describe '.switch_and_hold' do
+    it 'requires a block' do
+      expect { described_class.switch_and_hold('tenant1') }.to(raise_error(ArgumentError, /requires a block/))
+    end
+
+    it 'runs the block in the tenant and returns its value with a release callable' do
+      result, release = described_class.switch_and_hold('tenant1') { Apartment::Current.tenant }
+
+      expect(result).to(eq('tenant1'))
+      expect(release).to(respond_to(:call))
+    end
+
+    it 'keeps the tenant after the block returns, until release runs' do
+      Apartment::Current.tenant = 'base'
+
+      _result, release = described_class.switch_and_hold('tenant1') {}
+
+      expect(Apartment::Current.tenant).to(eq('tenant1'))
+      expect(Apartment::Current.previous_tenant).to(eq('base'))
+      release.call
+      expect(Apartment::Current.tenant).to(eq('base'))
+      expect(Apartment::Current.previous_tenant).to(be_nil)
+    end
+
+    it 'restores the previous tenant before an error from the block propagates' do
+      Apartment::Current.tenant = 'base'
+
+      expect do
+        described_class.switch_and_hold('tenant1') { raise('boom') }
+      end.to(raise_error(RuntimeError, 'boom'))
+
+      expect(Apartment::Current.tenant).to(eq('base'))
+      expect(Apartment::Current.previous_tenant).to(be_nil)
+    end
+
+    it 'refuses the default tenant when default_tenant_switch_allowed is false, as switch does' do
+      Apartment.configure do |config|
+        config.tenant_strategy = :schema
+        config.tenants_provider = -> { %w[tenant1] }
+        config.default_tenant = 'public'
+        config.default_tenant_switch_allowed = false
+      end
+
+      expect { described_class.switch_and_hold('public') {} }
+        .to(raise_error(Apartment::ApartmentError, /default_tenant_switch_allowed = false/))
+      expect(Apartment::Current.tenant).to(be_nil)
+    end
+  end
+
   describe '.reload_schema_cache!' do
     let(:acme_cache)    { double('schema_cache', clear!: nil) }
     let(:widgets_cache) { double('schema_cache', clear!: nil) }
