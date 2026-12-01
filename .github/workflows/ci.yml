@@ -358,7 +358,7 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update $APT_OPTS
           sudo apt-get install -y -qq $APT_OPTS pgbouncer
-          apt-cache policy pgbouncer | head -3 # shows which repository the package came from
+          apt-cache policy pgbouncer # the version table names the repository the package came from
           pgbouncer --version
           # track_extra_parameters arrived in PgBouncer 1.20. Below that the safe
           # configuration cannot even be expressed, so fail loudly rather than
