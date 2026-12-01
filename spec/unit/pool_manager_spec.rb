@@ -91,6 +91,75 @@ RSpec.describe(Apartment::PoolManager) do
     end
   end
 
+  # create.apartment is tenant creation (Tenant.create), so nothing counted pool
+  # creation: churn could only be inferred from evict.apartment.
+  describe 'pool_create.apartment' do
+    let(:events) { Concurrent::Array.new }
+    let!(:subscriber) do
+      ActiveSupport::Notifications.subscribe('pool_create.apartment') do |*, payload|
+        events << { tenant: payload[:tenant], tracked: manager.tracked?(payload[:tenant]) }
+      end
+    end
+
+    after { ActiveSupport::Notifications.unsubscribe(subscriber) }
+
+    def admit_everything(mgr)
+      controller = Object.new
+      controller.define_singleton_method(:admit!) { |_key| nil }
+      mgr.admission_controller = controller
+    end
+
+    shared_examples 'a pool-create event' do
+      it 'fires once per cold create, after the pool is tracked, carrying the pool key' do
+        manager.fetch_or_create('acme:writing') { 'pool' }
+        manager.fetch_or_create('acme:writing') { 'unused' }
+
+        expect(events).to(eq([{ tenant: 'acme:writing', tracked: true }]))
+      end
+
+      it 'does not fire when the block raises' do
+        expect { manager.fetch_or_create('bad') { raise('boom') } }.to(raise_error('boom'))
+        expect(events).to(be_empty)
+      end
+
+      # Fired outside the creation lock (the map's write lock uncapped,
+      # @create_mutex capped): a subscriber that resolves another pool would
+      # otherwise raise ThreadError on a recursive lock, and a slow one would
+      # stall every other creator in the process.
+      it 'fires outside the creation lock, so a subscriber can create another pool' do
+        mgr = manager
+        nested = ActiveSupport::Notifications.subscribe('pool_create.apartment') do |*, payload|
+          mgr.fetch_or_create('beta:writing') { 'pool_beta' } if payload[:tenant] == 'acme:writing'
+        end
+
+        manager.fetch_or_create('acme:writing') { 'pool' }
+
+        expect(manager.tracked?('beta:writing')).to(be(true))
+      ensure
+        ActiveSupport::Notifications.unsubscribe(nested)
+      end
+    end
+
+    context 'without an admission controller' do
+      it_behaves_like 'a pool-create event'
+    end
+
+    context 'with an admission controller' do
+      before { admit_everything(manager) }
+
+      it_behaves_like 'a pool-create event'
+
+      it 'does not fire when admission refuses the pool' do
+        manager.admission_controller = Object.new.tap do |c|
+          c.define_singleton_method(:admit!) { |_key| raise(Apartment::PoolCapacityReached.new(max_total: 1)) }
+        end
+
+        expect { manager.fetch_or_create('acme:writing') { 'pool' } }.to(raise_error(Apartment::PoolCapacityReached))
+        expect(events).to(be_empty)
+      end
+    end
+  end
+
   describe '#get' do
     it 'returns the pool for an existing tenant' do
       manager.fetch_or_create('tenant_a') { 'pool_a' }

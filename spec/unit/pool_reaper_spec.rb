@@ -723,6 +723,31 @@ RSpec.describe(Apartment::PoolReaper) do
         ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
       end
 
+      # in_use covers two different situations: a connection leased to a thread
+      # with no transaction open (the fan-out lease leak docs/observability.md
+      # describes), and a transaction still open (work in flight, or abandoned
+      # mid-transaction). The breakdown separates them beside the tally, so the
+      # tally's buckets still sum to current. A transaction counts as
+      # open_transaction whether or not its connection is still leased.
+      it 'breaks in_use down into leased-only and open-transaction pools' do
+        pool_manager.fetch_or_create('tx_leased') { in_use_pool(leased: true, open_tx: 1) }
+        pool_manager.fetch_or_create('tx_unleased') { in_use_pool(leased: false, open_tx: 2) }
+        stamp('tx_leased', 400)
+        stamp('tx_unleased', 500)
+
+        events = Concurrent::Array.new
+        ActiveSupport::Notifications.subscribe('cap_unmet.apartment') { |e| events << e }
+
+        reaper.admit!('incoming')
+
+        payload = events.last.payload
+        expect(payload[:skipped]).to(eq({ pinned: 0, in_use: 4, default: 0 }))
+        expect(payload[:in_use_breakdown]).to(eq({ leased: 2, open_transaction: 2 }))
+        expect(payload[:skipped].values.sum).to(eq(payload[:current]))
+      ensure
+        ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
+      end
+
       # Pins the reset. `skipped ||= {}` (accumulating across passes) leaves
       # every other example in this file green, so without this one the
       # semantics are free to drift. Accumulating would count each protected
@@ -743,6 +768,7 @@ RSpec.describe(Apartment::PoolReaper) do
         reaper.admit!('incoming')
 
         expect(events.last.payload[:skipped]).to(eq({ pinned: 0, in_use: 2, default: 0 }))
+        expect(events.last.payload[:in_use_breakdown]).to(eq({ leased: 2, open_transaction: 0 }))
       ensure
         ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
       end
