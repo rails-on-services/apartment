@@ -72,15 +72,17 @@ end
 
 `Apartment::Tenant.current` is unchanged between v3 and v4.
 
-**A switch no longer checks that the tenant exists.** v3's switch changed the connection (`SET search_path`, or a connect to the tenant's database) and raised `Apartment::TenantNotFound` when the schema or database was missing. A v4 switch only sets `Apartment::Current.tenant`; the tenant's pool is built by the first query, so a missing tenant fails there instead, with the engine's own error. On PostgreSQL schema-per-tenant that is an undefined-table error, because PostgreSQL skips a missing schema in `search_path` and the query falls through to the persistent schemas. Requests are covered by the elevator's tenant validation (see [Elevator Tenant Validation](#elevator-tenant-validation)). Code outside a request that rescued `TenantNotFound` around a switch (jobs, rake tasks, admin tools) gets no exception to rescue; check first:
+**A switch no longer checks that the tenant exists.** v3's switch changed the connection (`SET search_path`, or a connect to the tenant's database) and raised `Apartment::TenantNotFound` when the schema or database was missing. A v4 switch only sets `Apartment::Current.tenant`; the tenant's pool is built by the first query, so a missing tenant fails there instead. In development and test, building the pool runs the pending-migration check against the missing schema, so the first query raises `Apartment::PendingMigrationError` ("Tenant 'ghost' has pending migrations"). In production it fails with the engine's own error: on PostgreSQL schema-per-tenant an undefined-table error (`PG::UndefinedTable`), because PostgreSQL skips a missing schema in `search_path` and the query falls through to the persistent schemas. Requests are covered by the elevator's tenant validation (see [Elevator Tenant Validation](#elevator-tenant-validation)). Code outside a request that rescued `TenantNotFound` around a switch (jobs, rake tasks, admin tools) gets no exception to rescue; check first:
 
 ```ruby
-raise(Apartment::TenantNotFound, tenant) unless Apartment.tenant_validator.call(tenant)
+unless tenant.to_s == Apartment::Tenant.default_tenant.to_s || Apartment.tenant_validator.call(tenant)
+  raise(Apartment::TenantNotFound, tenant)
+end
 
 Apartment::Tenant.switch(tenant) { ... }
 ```
 
-`tenant_validator` answers from `tenants_provider`, not from the database. The same laziness affects code that switches into a tenant and then creates it: it works while nothing queries before `Tenant.create`, but a query there builds the tenant's pool against a schema with no tables, and in development `check_pending_migrations` rejects that pool. Create the tenant first, or switch only around work that runs after the create.
+`tenant_validator` answers from `tenants_provider`, not from the database, and the default tenant is not in it, so the guard exempts it as the elevator does. The same laziness affects code that switches into a tenant and then creates it: it works while nothing queries before `Tenant.create`, but a query there builds the tenant's pool against a schema that doesn't exist yet, and in development `check_pending_migrations` rejects that pool. Create the tenant first, or switch only around work that runs after the create.
 
 ### New v4 predicates and guard (optional)
 
@@ -243,9 +245,9 @@ Key config options for pool tuning:
 
 ### Raw SQL that names a pinned table
 
-On PostgreSQL schema-per-tenant with `force_separate_pinned_pool`, a pinned model keeps its **unqualified** table name, `accounts` rather than `public.accounts`. The model is unaffected: its own pool's `search_path` is the default tenant. SQL that names the table without going through the model is not. A tenant connection resolves `accounts` through the tenant's `search_path`, and with `schema_load_strategy: :schema_rb` (or `:sql`) every tenant schema has its own copy of every table in the schema file, pinned ones included, empty and ahead of the default tenant. A raw query, a string `joins`, or a database view created in a tenant schema then reads the empty copy and returns no rows, with nothing raised.
+On PostgreSQL schema-per-tenant with `force_separate_pinned_pool`, a pinned model keeps its **unqualified** table name, `accounts` rather than `public.accounts`. The model is unaffected: its own pool's `search_path` is the default tenant. SQL that names the table without going through the model is not. A tenant connection resolves `accounts` through the tenant's `search_path`, and with `schema_load_strategy: :schema_rb` (or `:sql`) every tenant schema has its own copy of every table in the schema file, pinned ones included, empty and ahead of the default tenant. A raw query, a string `joins`, an association `joins` from a tenant model (`Post.joins(:account)`), or a database view created in a tenant schema then reads the empty copy and returns no rows, with nothing raised; `Post.first.account` still finds the row, because it queries through the pinned model's own pool.
 
-v3's `excluded_models` set the table name to `public.accounts`, so SQL written against v3, or built from `Account.table_name`, could use the bare name. Name the default tenant's table explicitly (`"public.#{Account.table_name}"` when building SQL), or read it through the model. Without `force_separate_pinned_pool` the table name is qualified, as in v3.
+v3's `excluded_models` set the table name to `public.accounts`, so SQL written against v3, or built from `Account.table_name`, could use the bare name. Name the default tenant's table explicitly when building SQL, in a way that holds with the flag on or off (`"#{Apartment::Tenant.default_tenant}.#{Account.table_name.split('.').last}"`), or use the pinned model's own queries (`Account.where(...)`, `post.account`) rather than a join from a tenant model. Without `force_separate_pinned_pool` the table name is qualified, as in v3.
 
 ## Migration Steps
 

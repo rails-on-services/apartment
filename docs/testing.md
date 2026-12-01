@@ -91,7 +91,7 @@ The same reset happens again wherever Rails wraps work in its executor, which cl
   ActionController::TestCase::Behavior.prepend(ControllerTenant)
   ```
 
-- **Jobs performed by the test adapter** (`perform_enqueued_jobs`, `perform_now`) run through `ActiveJob::Base.execute`, inside the executor, so the job runs with no tenant even when it was enqueued inside one. In production a job backend's middleware usually carries the tenant (apartment-sidekiq stamps it on the job and switches around `perform`); under the test adapter nothing does. Carry it the same way: add the tenant in `serialize`, keep it in `deserialize`, and switch around `perform_now`. An `around_perform` callback is too late for code that reads the tenant while the job is deserialized (GlobalID arguments are located then).
+- **Jobs performed by the block form of `perform_enqueued_jobs`** (`perform_enqueued_jobs { ... }`, or by calling `ActiveJob::Base.execute` directly) run through `ActiveJob::Base.execute`, inside the executor, so the job runs with no tenant even when it was enqueued inside one. `perform_now`, and `perform_enqueued_jobs` without a block, call the job's `perform_now` and keep the example's tenant. In production a job backend's middleware usually carries the tenant (apartment-sidekiq stamps it on the job and switches around `perform`); under the test adapter nothing does. Carry it the same way: add the tenant in `serialize`, keep it in `deserialize`, and switch around `perform_now`. An `around_perform` callback is too late for code that reads the tenant while the job is deserialized (GlobalID arguments are located then).
 
 ## Cross-pool transaction visibility
 
@@ -139,6 +139,8 @@ end
 Apartment intentionally does not provide a "shared connection across all pools in test mode" option. That would diverge test behavior from production pool semantics in a way that hides real bugs.
 
 ### DatabaseCleaner `:transaction` covers one connection
+
+Prefer Rails' `use_transactional_fixtures`: it pins every writing pool, including the ones created during the example, and brings `Apartment::TestFixtures`' per-example pool reset. The class below is for suites that can't switch, for example because they also clean a non-ActiveRecord store through DatabaseCleaner, or mix transaction and truncation strategies per example group.
 
 Rails' transactional fixtures pin **every** writing pool, and pin pools created later in the example as they appear (a `!connection.active_record` subscriber). DatabaseCleaner's `:transaction` strategy opens its transaction on the one connection it leases when the example starts. Under pool-per-tenant, every pool the example reaches afterwards — the tenant's, after a switch, or a pinned model's separate pool — has no transaction, so its writes commit and leak into later examples. DatabaseCleaner suites need the fixtures' behaviour:
 
@@ -296,20 +298,17 @@ What to do instead, depending on the call site:
 
 ### Pools of tenants created inside an example
 
-A tenant created inside an example's transaction (`create(:account)`, a `Tenant.create` under test) is rolled back with it, but the pool its first query built is not: Apartment keeps it, and with the reaper stopped in tests (below) nothing ever removes it. Each holds a connection open, so a large suite that creates tenants climbs towards the database's `max_connections` and fails late with PostgreSQL's `FATAL: sorry, too many clients already`. After the example's cleanup has run, deregister every pool except the suite's standing tenants':
+This applies to suites without Rails' transactional fixtures: under them, `Apartment::TestFixtures` already calls `Apartment.reset_tenant_pools!` before each example.
+
+A tenant created inside an example's transaction (`create(:account)`, a `Tenant.create` under test) is rolled back with it, but the pool its first query built is not: Apartment keeps it, and with the reaper stopped in tests (below) nothing ever removes it. Each holds a connection open, so a large suite that creates tenants climbs towards the database's `max_connections` and fails late with PostgreSQL's `FATAL: sorry, too many clients already`. After the example's cleanup has run, reset the tenant pools:
 
 ```ruby
 RSpec.configure do |config|
-  config.append_after do
-    standing = %w[app tenant1]
-    keys = []
-    Apartment.pool_manager.each_pair { |key, _pool| keys << key }
-    keys.each { |key| Apartment.deregister_shard(key) unless standing.include?(key.rpartition(':').first) }
-  end
+  config.append_after { Apartment.reset_tenant_pools! }
 end
 ```
 
-It has to run after the cleaning strategy has unpinned the pools (`append_after` runs after the hooks declared before it), for the reason [the invariant](#the-invariant) gives.
+It has to run after the cleaning strategy has unpinned the pools (`append_after` runs after the hooks declared before it), for the reason [the invariant](#the-invariant) gives; if it ever runs before the unpin, `reset_tenant_pools!` raises `FixtureLifecycleViolation`. The suite's standing tenants get a new pool on their next query.
 
 ### Pool reaper
 
