@@ -300,15 +300,30 @@ What to do instead, depending on the call site:
 
 This applies to suites without Rails' transactional fixtures: under them, `Apartment::TestFixtures` already calls `Apartment.reset_tenant_pools!` before each example.
 
-A tenant created inside an example's transaction (`create(:account)`, a `Tenant.create` under test) is rolled back with it, but the pool its first query built is not: Apartment keeps it, and with the reaper stopped in tests (below) nothing ever removes it. Each holds a connection open, so a large suite that creates tenants climbs towards the database's `max_connections` and fails late with PostgreSQL's `FATAL: sorry, too many clients already`. After the example's cleanup has run, reset the tenant pools:
+A tenant created inside an example's transaction (`create(:account)`, a `Tenant.create` under test) is rolled back with it, but the pool its first query built is not: Apartment keeps it, and with the reaper stopped in tests (below) nothing ever removes it. Each holds a connection open, so a large suite that creates tenants climbs towards the database's `max_connections` and fails late with PostgreSQL's `FATAL: sorry, too many clients already`. After the example's cleanup has run, reset the tenant pools.
+
+The reset has to run after the cleaning strategy has unpinned the pools, for the reason [the invariant](#the-invariant) gives; if it runs before the unpin, `reset_tenant_pools!` raises `FixtureLifecycleViolation`. Where it goes depends on how the suite cleans. With `before` and `after` hooks, `append_after` runs it after the hooks declared before it:
 
 ```ruby
 RSpec.configure do |config|
+  config.before { DatabaseCleaner.start }
+  config.after { DatabaseCleaner.clean }
   config.append_after { Apartment.reset_tenant_pools! }
 end
 ```
 
-It has to run after the cleaning strategy has unpinned the pools (`append_after` runs after the hooks declared before it), for the reason [the invariant](#the-invariant) gives; if it ever runs before the unpin, `reset_tenant_pools!` raises `FixtureLifecycleViolation`. The suite's standing tenants get a new pool on their next query.
+With an `around` hook, every `after` hook, `append_after` included, runs inside `example.run`, before the cleaning block exits and unpins the pools. Reset after `DatabaseCleaner.cleaning` returns instead:
+
+```ruby
+RSpec.configure do |config|
+  config.around do |example|
+    DatabaseCleaner.cleaning { example.run }
+    Apartment.reset_tenant_pools!
+  end
+end
+```
+
+The suite's standing tenants get a new pool on their next query.
 
 ### Pool reaper
 
