@@ -1,7 +1,9 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'open3'
 require 'rake'
+require 'tmpdir'
 
 # spec_helper.rb deliberately does not load Rails — the gem suite is
 # Rails-free (see spec/support/rails_stub.rb). This spec self-requires
@@ -248,6 +250,88 @@ if railtie_loaded
 
         expect { Apartment::Railtie.enhance_migrate_tasks! }.not_to(raise_error)
         expect(Rake::Task.tasks).to(be_empty)
+      end
+
+      # The stub above returns the YAML, so pin that Rails still has the method the hook reads.
+      it 'reads a method Rails still defines' do
+        expect(ActiveRecord::Tasks::DatabaseTasks).to(respond_to(:setup_initial_database_yaml))
+      end
+    end
+
+    # The examples above call enhance_migrate_tasks! on hand-made tasks. These load a real Rails
+    # application's tasks in a child process, so they also fail if the rake_tasks block stops calling
+    # the hook or runs before Rails defines the migrate tasks. The app migrates a SQLite database whose
+    # migration prints a line, and apartment:migrate is replaced with one that prints a line, so the
+    # output shows what ran and in which order.
+    describe 'rake db:migrate in a Rails application' do
+      let(:app_dir) { Dir.mktmpdir('apartment_tasks_app') }
+
+      after { FileUtils.rm_rf(app_dir) }
+
+      def write_app(databases)
+        write_file('Rakefile', <<~RUBY)
+          $LOAD_PATH.unshift(#{File.expand_path('../../lib', __dir__).inspect})
+          require 'rails'
+          require 'active_record/railtie'
+          require 'apartment'
+          require 'apartment/railtie'
+
+          class TasksApp < Rails::Application
+            config.root = __dir__
+            config.eager_load = false
+            config.logger = Logger.new(nil)
+          end
+
+          Rails.application.load_tasks
+
+          Rake::Task['apartment:migrate'].clear_actions
+          Rake::Task['apartment:migrate'].enhance { puts 'tenants migrated' }
+        RUBY
+        write_file('config/environment.rb', 'Rails.application.initialize!')
+        write_file('config/initializers/apartment.rb', <<~RUBY)
+          Apartment.configure do |config|
+            config.tenant_strategy = :database_name
+            config.tenants_provider = -> { [] }
+            config.default_tenant = 'default'
+          end
+        RUBY
+        configs = databases.transform_values { |db| db.merge('adapter' => 'sqlite3') }
+        write_file('config/database.yml', { 'test' => configs }.to_yaml)
+        databases.each do |name, db|
+          write_file(File.join(db.fetch('migrations_paths', 'db/migrate'), '20260101000000_create_marker.rb'), <<~RUBY)
+            class CreateMarker < ActiveRecord::Migration[#{ActiveRecord::Migration.current_version}]
+              def up = puts('#{name} migrated')
+            end
+          RUBY
+        end
+      end
+
+      def write_file(path, content)
+        full_path = File.join(app_dir, path)
+        FileUtils.mkdir_p(File.dirname(full_path))
+        File.write(full_path, content)
+      end
+
+      def rake(*tasks)
+        output, status = Open3.capture2e({ 'RAILS_ENV' => 'test' }, RbConfig.ruby, Gem.bin_path('rake', 'rake'), *tasks,
+                                         chdir: app_dir)
+        raise("rake #{tasks.join(' ')} failed:\n#{output}") unless status.success?
+
+        output.lines.map(&:chomp).grep(/ migrated\z/)
+      end
+
+      it 'migrates the tenants after db:migrate in a single-database app' do
+        write_app('db_master' => { 'database' => 'db/master.sqlite3' })
+
+        expect(rake('db:migrate')).to(eq(['db_master migrated', 'tenants migrated']))
+      end
+
+      it 'migrates the tenants after db:migrate:primary, and not after another database' do
+        write_app('primary' => { 'database' => 'db/primary.sqlite3' },
+                  'animals' => { 'database' => 'db/animals.sqlite3', 'migrations_paths' => 'db/animals_migrate' })
+
+        expect(rake('db:migrate:animals')).to(eq(['animals migrated']))
+        expect(rake('db:migrate:primary')).to(eq(['primary migrated', 'tenants migrated']))
       end
     end
 
