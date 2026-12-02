@@ -262,9 +262,16 @@ if railtie_loaded
     # application's tasks in a child process, so they also fail if the rake_tasks block stops calling
     # the hook or runs before Rails defines the migrate tasks. The app migrates a SQLite database whose
     # migration prints a line, and apartment:migrate is replaced with one that prints a line, so the
-    # output shows what ran and in which order.
+    # output shows what ran and in which order. The PG job reruns spec/unit with a bundle that has no
+    # sqlite3; the unit job, on the sqlite3 gemfiles, runs these.
     describe 'rake db:migrate in a Rails application' do
       let(:app_dir) { Dir.mktmpdir('apartment_tasks_app') }
+
+      before do
+        require('sqlite3')
+      rescue LoadError => e
+        skip("sqlite3 unavailable in this bundle: #{e.class}")
+      end
 
       after { FileUtils.rm_rf(app_dir) }
 
