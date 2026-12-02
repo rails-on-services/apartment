@@ -7,11 +7,15 @@ require 'apartment/elevators/generic'
 RSpec.describe(Apartment::Elevators::Generic) do
   let(:inner_app) { ->(env) { [200, { 'Content-Type' => 'text/plain' }, [env['apartment.tenant'] || 'default']] } }
 
+  # Stands in for Tenant.switch_and_hold: runs the block in place and returns
+  # its value with a no-op release.
+  def hold_in_place = ->(_tenant, &blk) { [blk.call, -> {}] }
+
   describe '#call' do
     it 'switches tenant when processor returns a tenant name' do
       elevator = described_class.new(inner_app, ->(_req) { 'acme' })
 
-      expect(Apartment::Tenant).to(receive(:switch).with('acme').and_yield)
+      expect(Apartment::Tenant).to(receive(:switch_and_hold).with('acme', &hold_in_place))
 
       elevator.call(Rack::MockRequest.env_for('http://example.com'))
     end
@@ -19,7 +23,7 @@ RSpec.describe(Apartment::Elevators::Generic) do
     it 'does not switch when processor returns nil' do
       elevator = described_class.new(inner_app, ->(_req) {})
 
-      expect(Apartment::Tenant).not_to(receive(:switch))
+      expect(Apartment::Tenant).not_to(receive(:switch_and_hold))
 
       elevator.call(Rack::MockRequest.env_for('http://example.com'))
     end
@@ -39,7 +43,7 @@ RSpec.describe(Apartment::Elevators::Generic) do
       end
 
       elevator = subclass.new(inner_app)
-      expect(Apartment::Tenant).to(receive(:switch).with('from_subclass').and_yield)
+      expect(Apartment::Tenant).to(receive(:switch_and_hold).with('from_subclass', &hold_in_place))
 
       elevator.call(Rack::MockRequest.env_for('http://example.com'))
     end
@@ -55,13 +59,46 @@ RSpec.describe(Apartment::Elevators::Generic) do
         .to(raise_error(Apartment::TenantNotFound))
     end
 
-    it 'propagates exceptions from Tenant.switch' do
+    it 'propagates exceptions from the tenant switch' do
       elevator = described_class.new(inner_app, ->(_req) { 'acme' })
 
-      allow(Apartment::Tenant).to(receive(:switch).and_raise(Apartment::TenantNotFound, 'acme'))
+      allow(Apartment::Tenant).to(receive(:switch_and_hold).and_raise(Apartment::TenantNotFound, 'acme'))
 
       expect { elevator.call(Rack::MockRequest.env_for('http://example.com')) }
         .to(raise_error(Apartment::TenantNotFound))
+    end
+  end
+
+  describe 'response body lifetime' do
+    let(:env) { Rack::MockRequest.env_for('http://acme.example.com/') }
+    let(:app_body) do
+      Class.new do
+        attr_reader :closed
+
+        def each = yield('ok')
+
+        def close
+          @closed = true
+        end
+      end.new
+    end
+    let(:elevator) { described_class.new(->(_env) { [200, {}, app_body] }, ->(_req) { 'acme' }) }
+
+    after { Apartment::Current.reset }
+
+    it 'keeps the tenant entered after #call returns, until Rack closes the body' do
+      _status, _headers, body = elevator.call(env)
+
+      expect(Apartment::Current.tenant).to(eq('acme'))
+      body.close
+      expect(Apartment::Current.tenant).to(be_nil)
+    end
+
+    it "closes the app's own body when Rack closes the response" do
+      _status, _headers, body = elevator.call(env)
+      body.close
+
+      expect(app_body.closed).to(be(true))
     end
   end
 
@@ -89,9 +126,9 @@ RSpec.describe(Apartment::Elevators::Generic) do
 
     it 'switches when the resolved tenant is valid' do
       switched = nil
-      allow(Apartment::Tenant).to(receive(:switch)) do |name, &blk|
+      allow(Apartment::Tenant).to(receive(:switch_and_hold)) do |name, &blk|
         switched = name
-        blk.call
+        [blk.call, -> {}]
       end
       elevator = described_class.new(app, ->(_req) { 'acme' })
       elevator.call(env)
@@ -121,9 +158,9 @@ RSpec.describe(Apartment::Elevators::Generic) do
 
     it 'treats the default tenant as always valid' do
       switched = nil
-      allow(Apartment::Tenant).to(receive(:switch)) do |name, &blk|
+      allow(Apartment::Tenant).to(receive(:switch_and_hold)) do |name, &blk|
         switched = name
-        blk.call
+        [blk.call, -> {}]
       end
       elevator = described_class.new(app, ->(_req) { 'public' })
       elevator.call(env)
@@ -198,7 +235,7 @@ RSpec.describe(Apartment::Elevators::Generic) do
 
     it 'evicts and routes through the not-found path on a confirmed missing container' do
       stub_adapter(gone: true)
-      allow(Apartment::Tenant).to(receive(:switch).with('acme').and_raise(db_error_class, 'schema gone'))
+      allow(Apartment::Tenant).to(receive(:switch_and_hold).with('acme').and_raise(db_error_class, 'schema gone'))
       elevator = described_class.new(app, ->(_req) { 'acme' })
 
       expect { elevator.call(env) }.to(raise_error(Apartment::TenantNotFound, /acme/))
@@ -213,7 +250,7 @@ RSpec.describe(Apartment::Elevators::Generic) do
         c.tenant_not_found_handler = ->(tenant, _request) { [404, {}, ["gone: #{tenant}"]] }
       end
       stub_adapter(gone: true)
-      allow(Apartment::Tenant).to(receive(:switch).with('acme').and_raise(db_error_class, 'schema gone'))
+      allow(Apartment::Tenant).to(receive(:switch_and_hold).with('acme').and_raise(db_error_class, 'schema gone'))
       elevator = described_class.new(app, ->(_req) { 'acme' })
 
       expect(elevator.call(env)).to(eq([404, {}, ['gone: acme']]))
@@ -225,7 +262,7 @@ RSpec.describe(Apartment::Elevators::Generic) do
       # the fail-safe must still convert the confirmed drop to a 404, not raise
       # NoMethodError trying to evict.
       allow(Apartment).to(receive(:tenant_validator).and_return(->(_name) { true }))
-      allow(Apartment::Tenant).to(receive(:switch).with('acme').and_raise(db_error_class, 'schema gone'))
+      allow(Apartment::Tenant).to(receive(:switch_and_hold).with('acme').and_raise(db_error_class, 'schema gone'))
       elevator = described_class.new(app, ->(_req) { 'acme' })
 
       expect { elevator.call(env) }.to(raise_error(Apartment::TenantNotFound, /acme/))
@@ -233,7 +270,7 @@ RSpec.describe(Apartment::Elevators::Generic) do
 
     it 're-raises the original error when the container still exists (not a drop)' do
       stub_adapter(gone: false)
-      allow(Apartment::Tenant).to(receive(:switch).with('acme').and_raise(db_error_class, 'real bug'))
+      allow(Apartment::Tenant).to(receive(:switch_and_hold).with('acme').and_raise(db_error_class, 'real bug'))
       elevator = described_class.new(app, ->(_req) { 'acme' })
 
       expect { elevator.call(env) }.to(raise_error(db_error_class, 'real bug'))
@@ -242,7 +279,7 @@ RSpec.describe(Apartment::Elevators::Generic) do
 
     it 'does not classify errors outside the adapter failsafe set' do
       adapter = stub_adapter(gone: true)
-      allow(Apartment::Tenant).to(receive(:switch).with('acme').and_raise(RuntimeError, 'unrelated'))
+      allow(Apartment::Tenant).to(receive(:switch_and_hold).with('acme').and_raise(RuntimeError, 'unrelated'))
       elevator = described_class.new(app, ->(_req) { 'acme' })
 
       expect { elevator.call(env) }.to(raise_error(RuntimeError, 'unrelated'))
@@ -252,10 +289,11 @@ RSpec.describe(Apartment::Elevators::Generic) do
     it 'leaves the happy path unwrapped when the adapter declares no failsafe errors' do
       adapter = instance_double(Apartment::Adapters::AbstractAdapter, failsafe_error_classes: [])
       allow(Apartment).to(receive(:adapter).and_return(adapter))
-      allow(Apartment::Tenant).to(receive(:switch).with('acme').and_yield)
+      allow(Apartment::Tenant).to(receive(:switch_and_hold).with('acme', &hold_in_place))
       elevator = described_class.new(app, ->(_req) { 'acme' })
 
-      expect(elevator.call(env)).to(eq([200, {}, ['ok']]))
+      status, headers, body = elevator.call(env)
+      expect([status, headers, body.to_ary]).to(eq([200, {}, ['ok']]))
     end
   end
 end

@@ -171,8 +171,8 @@ Pure module, no IO. `validate!(name, strategy:, adapter_name:)` checks common ru
 
 **Tenant creation**: `Tenant.create` → `adapter.create` → `TenantNameValidator.validate!` → callbacks → `create_tenant` (subclass) → `import_schema` (if configured) → instrumentation
 
-**Tenant switching (v4)**: `Tenant.switch` → `Current.tenant =` → yield → ensure restore. No SQL switching — connection pool resolved by `ConnectionHandling` patch (Phase 2.3).
+**Tenant switching (v4)**: `Tenant.switch` → `switch_and_hold` (`Current.tenant =` → yield, restore if it raises) → release. No SQL switching — connection pool resolved by `ConnectionHandling` patch (Phase 2.3). `switch_and_hold` is `@api private`: it exists for the elevator, whose scope ends at a Rack body close rather than a block return.
 
 **Migration flow**: `Migrator#run` → Phase 1: migrate primary (default tenant) → Phase 2: migrate tenants (sequential or parallel via threads) → Phase 3: schema dump → return `MigrationRun`
 
-**Request flow**: HTTP → Elevator middleware → `Tenant.switch` → app processes → ensure cleanup
+**Request flow**: HTTP → Elevator middleware → `Tenant.switch_and_hold` → app processes → body wrapped in `Rack::BodyProxy` → server iterates the body (tenant still entered) → body close releases the tenant. An app error releases it before propagating.

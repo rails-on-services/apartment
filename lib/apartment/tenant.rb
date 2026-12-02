@@ -12,21 +12,42 @@ module Apartment
       def switch(tenant, &block)
         raise(ArgumentError, 'Apartment::Tenant.switch requires a block') unless block
 
+        result, release = switch_and_hold(tenant, &block)
+        release.call
+        result
+      end
+
+      # Like #switch, except the tenant outlives the block: it stays entered
+      # until the returned release callable runs. If the block raises, the
+      # previous tenant is restored before the error propagates. This is for a
+      # scope that ends in a callback rather than a block return: the elevator
+      # holds a request's tenant until Rack closes the response body, because a
+      # streamed body runs after the middleware stack has returned. Application
+      # code uses #switch.
+      #
+      # @api private
+      # @return [Array(Object, Proc)] the block's value, and the callable that
+      #   restores the previous tenant. Call it once, on the same thread or fiber.
+      def switch_and_hold(tenant, &block)
+        raise(ArgumentError, 'Apartment::Tenant.switch_and_hold requires a block') unless block
+
         guard_default_tenant_switch!(tenant)
 
         previous = Current.tenant
-        begin
-          Current.tenant = tenant
-          Current.previous_tenant = previous
-          if tagged_logging?
-            Rails.logger.tagged("tenant=#{tenant}", &block)
-          else
-            yield
-          end
-        ensure
+        release = lambda do
           Current.tenant = previous
           Current.previous_tenant = nil
         end
+        returned = false
+        begin
+          Current.tenant = tenant
+          Current.previous_tenant = previous
+          result = tagged_logging? ? Rails.logger.tagged("tenant=#{tenant}", &block) : yield
+          returned = true
+        ensure
+          release.call unless returned
+        end
+        [result, release]
       end
 
       # Direct switch without block. Discouraged — prefer switch with block.
