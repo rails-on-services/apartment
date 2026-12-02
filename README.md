@@ -426,6 +426,8 @@ For automatic tenant propagation:
 - [apartment-sidekiq](https://github.com/rails-on-services/apartment-sidekiq)
 - [apartment-activejob](https://github.com/rails-on-services/apartment-activejob)
 
+On Rails 8.1, apartment-activejob 1.0.1 loses the tenant when a job runs outside the Rails executor: the job performs with no tenant set. That covers the test adapter's `perform_enqueued_jobs`, and any adapter that calls `ActiveJob::Base.execute` with no executor active, such as `:async`. Sidekiq and Solid Queue run jobs inside the executor and keep the tenant. Until a fixed release, switch inside `perform` as above for jobs that run on those paths.
+
 A job that forgets to switch runs in the default tenant — for `Rails.cache` and
 other `Tenant.current`-derived resources that silently contaminate another
 tenant's keyspace. Guard routed work with `Apartment::Tenant.require_tenant!`
