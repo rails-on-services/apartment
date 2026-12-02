@@ -448,9 +448,10 @@ module Apartment # rubocop:disable Metrics/ModuleLength
       @adapter = nil
     end
 
-    # Refuse to discard tenant pools while Rails' transactional fixtures own
-    # them. The recreated pool would have a fresh object identity that the
-    # fixture transaction never enrolled, causing silent test pollution.
+    # Refuse to discard tenant pools while a test owns them: Rails'
+    # transactional fixtures, or a cleaner that pins connections. The
+    # recreated pool would have a fresh object identity that the test's
+    # transaction never enrolled, causing silent test pollution.
     # Test-env-scoped via +Rails.env.test?+ so production keeps the existing
     # semantics; reuses the same +@pinned_connection+ primitive the reaper
     # already reads. See docs/designs/fixture-pool-lifecycle.md.

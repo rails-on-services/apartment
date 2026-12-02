@@ -41,18 +41,21 @@ Failure-class members 1–4 and the workstream's escape-hatch resolution. Detail
 
 2. **Reaper in-use guard** (#400). `PoolReaper` skips pools with leased connections or open transactions via `pool_in_use?` at `lib/apartment/pool_reaper.rb:175-182`.
 
-3. **`reset_tenant_pools!` guard** (`abcf755`, via PR #403's squash; PR #402 was closed as merged-via-#403 after a branching mistake). Refuses the call when any pool carries `@pinned_connection`, raising `Apartment::FixtureLifecycleViolation` (defined at `lib/apartment/errors.rb:47`). Test-env-scoped via `Rails.env.test?`; production keeps existing semantics. Reuses the same `@pinned_connection` detection primitive — no new heuristics.
+3. **`reset_tenant_pools!` guard** (`abcf755`, via PR #403's squash; PR #402 was closed as merged-via-#403 after a branching mistake). Refuses the call when any pool carries `@pinned_connection`, raising `Apartment::FixtureLifecycleViolation` (defined in `lib/apartment/errors.rb`). Test-env-scoped via `Rails.env.test?`; production keeps existing semantics. Reuses the same `@pinned_connection` detection primitive — no new heuristics.
 
    Contract-locked error text (asserted by the integration spec):
 
    ```
    Apartment::FixtureLifecycleViolation: reset_tenant_pools! called while pool
-   'acme:writing' is pinned by transactional fixtures. To cycle pools mid-suite,
-   disable transactional fixtures for this test (use_transactional_tests = false)
-   and clean up by deletion. See docs/testing.md.
+   'acme:writing' is pinned, by Rails' transactional fixtures or by a test cleaner
+   that pins connections (pin_connection!). Discarding a pinned pool breaks the
+   test's rollback, so call reset_tenant_pools! after the pin is released: after
+   the cleaner's clean step, or outside transactional fixtures
+   (use_transactional_tests = false, cleaning up by deletion). See docs/testing.md,
+   "Pool lifecycle in tests".
    ```
 
-   The message previously pointed at an `Apartment::Test::Truncation` module on the roadmap. The escape-hatch workstream item (Shipped #6) is now closed docs-only — see [docs/testing.md § Cycling pools mid-suite](../testing.md#cycling-pools-mid-suite) for the recipe. The message text was updated in lockstep so the violation directs users to the actual documented opt-out.
+   The message previously pointed at an `Apartment::Test::Truncation` module on the roadmap. The escape-hatch workstream item (Shipped #6) is now closed docs-only — see [docs/testing.md § Cycling pools mid-suite](../testing.md#cycling-pools-mid-suite) for the recipe. The message text was updated in lockstep so the violation directs users to the actual documented opt-out. It changed again once docs/testing.md documented a DatabaseCleaner strategy that pins every writing pool (#515): the guard reads `@pinned_connection`, not who set it, so a suite with transactional fixtures already off was told to turn them off. The message now names both owners of a pin and says to reset after the pin is released.
 
 4. **Integration spec** (`spec/integration/v4/fixture_pool_lifecycle_spec.rb`, `abcf755`). At closure, five `:writing` examples covered the guard, the contract-locked message, the negative case, the pool-identity mechanism, and the (a′) tiebreaker. Re-verified 2026-05-19: green on Rails 7.2 / 8.0 / 8.1 + PG, all matrix versions. The (a′) result confirms lazy enrollment is reliable, so `preload_test_pools!` stays unbuilt (see Never #6). (The spec has since grown a `:reading` context + a both-roles example — see Shipped #7.)
 
