@@ -145,6 +145,61 @@ RSpec.describe(Apartment::Tenant) do
       expect(Apartment::Current.tenant).to(eq('base'))
     end
 
+    # A halted callback chain skips the assignment without raising; the caller's block must not run under the old tenant
+    describe 'when a callback halts the switch' do
+      shared_examples 'a halted switch' do
+        it 'raise TenantSwitchHalted from switch without running the block, and skip the exit callbacks' do
+          inside = false
+
+          expect { described_class.switch('tenant1') { inside = true } }
+            .to(raise_error(Apartment::TenantSwitchHalted, /tenant 'tenant1'/))
+          expect(inside).to(be(false))
+          expect(log).not_to(include([:before, 'tenant1']))
+          expect(Apartment::Current.tenant).to(eq('base'))
+        end
+
+        it 'raise TenantSwitchHalted from switch! and leave the tenant unchanged' do
+          expect { described_class.switch!('tenant1') }.to(raise_error(Apartment::TenantSwitchHalted))
+          expect(Apartment::Current.tenant).to(eq('base'))
+        end
+
+        it 'raise TenantSwitchHalted from reset' do
+          expect { described_class.reset }.to(raise_error(Apartment::TenantSwitchHalted, /tenant 'public'/))
+          expect(Apartment::Current.tenant).to(eq('base'))
+        end
+
+        it 'raise TenantSwitchHalted from with_default_tenant without running the block' do
+          inside = false
+
+          expect { described_class.with_default_tenant { inside = true } }
+            .to(raise_error(Apartment::TenantSwitchHalted))
+          expect(inside).to(be(false))
+          expect(Apartment::Current.tenant).to(eq('base'))
+        end
+      end
+
+      context 'with a :before callback that throws :abort' do
+        before { callback_adapter_class.set_callback(:switch, :before) { throw(:abort) } }
+
+        it_behaves_like 'a halted switch'
+      end
+
+      context 'with an :around callback that does not yield' do
+        before { callback_adapter_class.set_callback(:switch, :around) { |_adapter, _block| nil } }
+
+        it_behaves_like 'a halted switch'
+      end
+
+      it 'still restore the previous tenant when a callback halts the way out' do
+        halting = false
+        callback_adapter_class.set_callback(:switch, :before) { throw(:abort) if halting }
+
+        described_class.switch('tenant1') { halting = true }
+
+        expect(Apartment::Current.tenant).to(eq('base'))
+      end
+    end
+
     # The Rails executor resets Apartment::Current at the end of each request and job.
     describe 'on a reset of Apartment::Current' do
       it 'run, leaving the tenant' do

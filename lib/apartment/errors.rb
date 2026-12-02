@@ -153,4 +153,18 @@ module Apartment
       )
     end
   end
+
+  # Raised by Apartment::Tenant.switch, switch!, reset and with_default_tenant
+  # when a :switch callback halts the change of tenant (a :before callback that
+  # throws :abort, an :around callback that does not yield). The tenant did not
+  # change, so the caller's block does not run: it would otherwise run under the
+  # previous tenant.
+  class TenantSwitchHalted < ApartmentError
+    attr_reader :tenant
+
+    def initialize(tenant = nil)
+      @tenant = tenant
+      super("A :switch callback halted the switch to tenant '#{tenant}'; the tenant did not change.")
+    end
+  end
 end

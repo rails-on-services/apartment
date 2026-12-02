@@ -23,6 +23,7 @@ module Apartment
             Current.previous_tenant = previous
             entered = true
           end
+          ensure_entered!(entered, tenant)
           if tagged_logging?
             Rails.logger.tagged("tenant=#{tenant}", &block)
           else
@@ -35,10 +36,13 @@ module Apartment
 
       # Direct switch without block. Discouraged — prefer switch with block.
       def switch!(tenant)
+        entered = false
         run_switch_callbacks(switch_callbacks?) do
           Current.previous_tenant = Current.tenant
           Current.tenant = tenant
+          entered = true
         end
+        ensure_entered!(entered, tenant)
       end
 
       # Current tenant name.
@@ -162,6 +166,7 @@ module Apartment
             Current.previous_tenant = previous
             entered = true
           end
+          ensure_entered!(entered, default)
           yield
         ensure
           restore_tenant(previous, callbacks: callbacks && entered)
@@ -431,6 +436,16 @@ module Apartment
         return yield unless callbacks
 
         adapter.run_callbacks(:switch, &)
+      end
+
+      # A :switch callback can halt the change of tenant without raising (a
+      # :before callback that throws :abort, an :around callback that does not
+      # yield). Entering a tenant raises then rather than run the caller's work
+      # under the previous tenant. Leaving needs no check: restore_tenant assigns
+      # the previous tenant again after the callbacks, and a reset of Current
+      # clears every attribute after leave_tenant_on_reset.
+      def ensure_entered!(entered, tenant)
+        raise(TenantSwitchHalted, tenant) unless entered
       end
 
       # Scans the adapter classes first, so a switch never resolves the adapter
