@@ -10,7 +10,7 @@ This spec covers the Migrator, schema dumper patch, schema cache generation, and
 - Fix Rails 8.1 `public.` prefix regression in `schema.rb` dumps
 - Support both `schema.rb` and `structure.sql` as schema formats
 - Provide schema cache generation (single canonical or per-tenant)
-- Wire into `db:migrate:DBNAME` for zero-config defaults while keeping `apartment:migrate` for full control
+- Wire into `db:migrate` and `db:migrate:DBNAME` for zero-config defaults while keeping `apartment:migrate` for full control
 
 ## Context & Motivation
 
@@ -208,9 +208,9 @@ Schema cache generation is opt-in. The Migrator does not generate caches by defa
 
 1. **Thor CLI** (primary, most options): `apartment migrate --threads 8 --db-config db_manager` — Phase 6 deliverable, not implemented in Phase 4
 2. **`apartment:migrate` rake** (thin wrapper): delegates to Migrator with config defaults, supports `VERSION=` env var
-3. **`db:migrate:DBNAME` enhancement** (Rails-native hook): when Apartment is loaded, enhances the task to also run `apartment:migrate` after the base migration
+3. **`db:migrate` and `db:migrate:DBNAME` enhancement** (Rails-native hook): when Apartment is loaded, enhances them to also run `apartment:migrate` after the base migration
 
-Thor commands are the canonical interface (Phase 6). Rake tasks are convenience wrappers. The `db:migrate:DBNAME` hook provides zero-config defaults.
+Thor commands are the canonical interface (Phase 6). Rake tasks are convenience wrappers. The `db:migrate` hook provides zero-config defaults.
 
 ### Rake tasks (Phase 4)
 
@@ -222,11 +222,13 @@ apartment:rollback[2]                   # rollback 2 steps (matches existing v4.
 
 These delegate to the Migrator. The existing v4.rake tasks are updated to wire through the Migrator instead of direct adapter calls. The rake task checks `ActiveRecord.dump_schema_after_migration` before invoking the Migrator's schema dump phase (the module-level accessor, not the removed `ActiveRecord::Base` method; see [ros-apartment#342](https://github.com/rails-on-services/apartment/pull/342)).
 
-### `db:migrate:DBNAME` enhancement
+### `db:migrate` and `db:migrate:DBNAME` enhancement
 
-When Apartment is loaded, the Railtie enhances `db:migrate:primary` (or whatever the primary database config is named) to also invoke `apartment:migrate`. This provides Rails-native compatibility without requiring users to know about Apartment's task namespace.
+When Apartment is configured, the Railtie enhances `db:migrate` and the primary database's `db:migrate:DBNAME` to also invoke `apartment:migrate`. This provides Rails-native compatibility without requiring users to know about Apartment's task namespace.
 
-The enhancement must not interfere with other database configs (e.g., `db:migrate:ddl_workspace`).
+Both are needed. Rails defines `db:migrate:DBNAME` only when the environment has more than one database, so a single-database app has `db:migrate` alone. The primary is the config named `primary`, or else the first one (Rails' own rule), so it can be named anything. The names are read from `database.yml` through `ActiveRecord::Tasks::DatabaseTasks.setup_initial_database_yaml`, the source `databases.rake` defines the tasks from: `rake_tasks` blocks run before `ActiveRecord::Base.configurations` is loaded. Rake invokes `apartment:migrate` once per process, so running both tasks migrates the tenants once. An app that loads the gem without calling `Apartment.configure` gets no tenant pass.
+
+The enhancement must not interfere with other database configs (e.g., `db:migrate:ddl_workspace`). Only `db:migrate` is hooked: `db:rollback` and `db:seed` are not (`apartment:rollback` takes its own step argument, and hooking `db:seed` would reseed every tenant whenever the primary is seeded).
 
 **Idempotency:** If `db:migrate:primary` triggers `apartment:migrate`, and the user then runs `apartment:migrate` directly, the Migrator checks for pending migrations per tenant. Tenants already up-to-date return `:skipped`. Phase 1 (primary database migration) also checks for pending migrations before executing. Running the Migrator twice is safe and fast.
 
@@ -307,7 +309,7 @@ lib/apartment/
 ├── schema_dumper_patch.rb   # NEW — Rails 8.1 public. prefix stripping
 ├── config.rb                # MODIFY — new config keys
 ├── tasks/v4.rake            # MODIFY — wire through Migrator
-├── railtie.rb               # MODIFY — db:migrate:DBNAME enhancement hook
+├── railtie.rb               # MODIFY — db:migrate and db:migrate:DBNAME enhancement hooks
 
 spec/unit/
 ├── migrator_spec.rb         # NEW

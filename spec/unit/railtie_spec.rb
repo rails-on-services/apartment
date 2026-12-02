@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'open3'
+require 'rake'
+require 'tmpdir'
 
 # spec_helper.rb deliberately does not load Rails — the gem suite is
 # Rails-free (see spec/support/rails_stub.rb). This spec self-requires
@@ -142,6 +145,200 @@ if railtie_loaded
       it 'does not emit the warning for a non-Header elevator' do
         configure_with(elevator: :subdomain)
         expect { initializer.run(app) }.not_to(output(/Header elevator/).to_stderr)
+      end
+    end
+
+    describe '.enhance_migrate_tasks!' do
+      let(:migrated) { [] }
+
+      around do |example|
+        original_app = Rake.application
+        Rake.application = Rake::Application.new
+        example.run
+      ensure
+        Rake.application = original_app
+      end
+
+      before do
+        allow(Rails).to(receive(:env).and_return(ActiveSupport::StringInquirer.new('test')))
+        allow(Apartment).to(receive(:config).and_return(instance_double(Apartment::Config)))
+        Rake::Task.define_task('apartment:migrate') { migrated << :tenants }
+      end
+
+      # The hook reads the database names from database.yml, as Rails' databases.rake does when it defines
+      # db:migrate:NAME: rake_tasks blocks run before ActiveRecord::Base.configurations is loaded.
+      def stub_databases(*names)
+        databases = names.index_with { |name| { 'adapter' => 'sqlite3', 'database' => "#{name}.sqlite3" } }
+        allow(ActiveRecord::Tasks::DatabaseTasks).to(receive(:setup_initial_database_yaml)
+          .and_return('test' => databases))
+      end
+
+      def define_migrate_tasks(*names)
+        names.each { |name| Rake::Task.define_task(name) { migrated << name } }
+      end
+
+      # Rails defines db:migrate:NAME only for more than one database.
+      it 'hooks db:migrate in a single-database app, whatever the database is named' do
+        stub_databases('db_master')
+        define_migrate_tasks('db:migrate')
+
+        Apartment::Railtie.enhance_migrate_tasks!
+        Rake::Task['db:migrate'].invoke
+
+        expect(migrated).to(eq(['db:migrate', :tenants]))
+      end
+
+      it "hooks the primary database's own task, not the others'" do
+        stub_databases('primary', 'animals')
+        define_migrate_tasks('db:migrate', 'db:migrate:primary', 'db:migrate:animals')
+
+        Apartment::Railtie.enhance_migrate_tasks!
+        Rake::Task['db:migrate:animals'].invoke
+        Rake::Task['db:migrate:primary'].invoke
+
+        expect(migrated).to(eq(['db:migrate:animals', 'db:migrate:primary', :tenants]))
+      end
+
+      it 'takes the first database as the primary when none is named primary' do
+        stub_databases('db_master', 'db_audit')
+        define_migrate_tasks('db:migrate', 'db:migrate:db_master', 'db:migrate:db_audit')
+
+        Apartment::Railtie.enhance_migrate_tasks!
+        Rake::Task['db:migrate:db_audit'].invoke
+        Rake::Task['db:migrate:db_master'].invoke
+
+        expect(migrated).to(eq(['db:migrate:db_audit', 'db:migrate:db_master', :tenants]))
+      end
+
+      it 'migrates the tenants once when db:migrate and the primary task both run' do
+        stub_databases('primary', 'animals')
+        define_migrate_tasks('db:migrate', 'db:migrate:primary', 'db:migrate:animals')
+
+        Apartment::Railtie.enhance_migrate_tasks!
+        Rake::Task['db:migrate'].invoke
+        Rake::Task['db:migrate:primary'].invoke
+
+        expect(migrated.count(:tenants)).to(eq(1))
+      end
+
+      # As in a real `rake` run, where load_tasks comes before the active_record.initialize_database initializer
+      it 'finds the primary while ActiveRecord::Base.configurations is still empty' do
+        stub_databases('primary', 'animals')
+        allow(ActiveRecord::Base).to(receive(:configurations).and_return(ActiveRecord::DatabaseConfigurations.new({})))
+        define_migrate_tasks('db:migrate:primary')
+
+        Apartment::Railtie.enhance_migrate_tasks!
+        Rake::Task['db:migrate:primary'].invoke
+
+        expect(migrated).to(eq(['db:migrate:primary', :tenants]))
+      end
+
+      it 'leaves the tenants alone in an app that never configured Apartment' do
+        stub_databases('db_master')
+        define_migrate_tasks('db:migrate')
+        allow(Apartment).to(receive(:config).and_return(nil))
+
+        Apartment::Railtie.enhance_migrate_tasks!
+
+        expect { Rake::Task['db:migrate'].invoke }.not_to(raise_error)
+        expect(migrated).to(eq(['db:migrate']))
+      end
+
+      it 'hooks nothing that is not defined' do
+        stub_databases
+        Rake.application.clear
+
+        expect { Apartment::Railtie.enhance_migrate_tasks! }.not_to(raise_error)
+        expect(Rake::Task.tasks).to(be_empty)
+      end
+
+      # The stub above returns the YAML, so pin that Rails still has the method the hook reads.
+      it 'reads a method Rails still defines' do
+        expect(ActiveRecord::Tasks::DatabaseTasks).to(respond_to(:setup_initial_database_yaml))
+      end
+    end
+
+    # The examples above call enhance_migrate_tasks! on hand-made tasks. These load a real Rails
+    # application's tasks in a child process, so they also fail if the rake_tasks block stops calling
+    # the hook or runs before Rails defines the migrate tasks. The app migrates a SQLite database whose
+    # migration prints a line, and apartment:migrate is replaced with one that prints a line, so the
+    # output shows what ran and in which order. The PG job reruns spec/unit with a bundle that has no
+    # sqlite3; the unit job, on the sqlite3 gemfiles, runs these.
+    describe 'rake db:migrate in a Rails application' do
+      let(:app_dir) { Dir.mktmpdir('apartment_tasks_app') }
+
+      before do
+        require('sqlite3')
+      rescue LoadError => e
+        skip("sqlite3 unavailable in this bundle: #{e.class}")
+      end
+
+      after { FileUtils.rm_rf(app_dir) }
+
+      def write_app(databases)
+        write_file('Rakefile', <<~RUBY)
+          $LOAD_PATH.unshift(#{File.expand_path('../../lib', __dir__).inspect})
+          require 'rails'
+          require 'active_record/railtie'
+          require 'apartment'
+          require 'apartment/railtie'
+
+          class TasksApp < Rails::Application
+            config.root = __dir__
+            config.eager_load = false
+            config.logger = Logger.new(nil)
+          end
+
+          Rails.application.load_tasks
+
+          Rake::Task['apartment:migrate'].clear_actions
+          Rake::Task['apartment:migrate'].enhance { puts 'tenants migrated' }
+        RUBY
+        write_file('config/environment.rb', 'Rails.application.initialize!')
+        write_file('config/initializers/apartment.rb', <<~RUBY)
+          Apartment.configure do |config|
+            config.tenant_strategy = :database_name
+            config.tenants_provider = -> { [] }
+            config.default_tenant = 'default'
+          end
+        RUBY
+        configs = databases.transform_values { |db| db.merge('adapter' => 'sqlite3') }
+        write_file('config/database.yml', { 'test' => configs }.to_yaml)
+        databases.each do |name, db|
+          write_file(File.join(db.fetch('migrations_paths', 'db/migrate'), '20260101000000_create_marker.rb'), <<~RUBY)
+            class CreateMarker < ActiveRecord::Migration[#{ActiveRecord::Migration.current_version}]
+              def up = puts('#{name} migrated')
+            end
+          RUBY
+        end
+      end
+
+      def write_file(path, content)
+        full_path = File.join(app_dir, path)
+        FileUtils.mkdir_p(File.dirname(full_path))
+        File.write(full_path, content)
+      end
+
+      def rake(*tasks)
+        output, status = Open3.capture2e({ 'RAILS_ENV' => 'test' }, RbConfig.ruby, Gem.bin_path('rake', 'rake'), *tasks,
+                                         chdir: app_dir)
+        raise("rake #{tasks.join(' ')} failed:\n#{output}") unless status.success?
+
+        output.lines.map(&:chomp).grep(/ migrated\z/)
+      end
+
+      it 'migrates the tenants after db:migrate in a single-database app' do
+        write_app('db_master' => { 'database' => 'db/master.sqlite3' })
+
+        expect(rake('db:migrate')).to(eq(['db_master migrated', 'tenants migrated']))
+      end
+
+      it 'migrates the tenants after db:migrate:primary, and not after another database' do
+        write_app('primary' => { 'database' => 'db/primary.sqlite3' },
+                  'animals' => { 'database' => 'db/animals.sqlite3', 'migrations_paths' => 'db/animals_migrate' })
+
+        expect(rake('db:migrate:animals')).to(eq(['animals migrated']))
+        expect(rake('db:migrate:primary')).to(eq(['primary migrated', 'tenants migrated']))
       end
     end
 
