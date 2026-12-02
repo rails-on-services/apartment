@@ -260,10 +260,11 @@ RSpec.describe(Apartment::PoolObserver) do
 
     it 'subscribes to all pool-lifecycle counter events' do
       observer
-      %i[create evict cap_unmet skip_evict reaper_stopped].each do |event|
+      %i[create pool_create evict cap_unmet skip_evict reaper_stopped].each do |event|
         Apartment::Instrumentation.instrument(event, {})
       end
-      expect(samples.map(&:name)).to(include(:create, :evict, :cap_unmet, :skip_evict, :reaper_stopped))
+      expect(samples.map(&:name))
+        .to(include(:create, :pool_create, :evict, :cap_unmet, :skip_evict, :reaper_stopped))
     end
 
     it 'promotes :reason into dimensions for any event carrying it (e.g. reaper_stopped)' do
