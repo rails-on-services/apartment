@@ -279,13 +279,16 @@ The failure-class inventory, rejected alternatives, and ongoing investigation li
 
 ### `Apartment.reset_tenant_pools!` in test env
 
-In `Rails.env.test?`, `Apartment.reset_tenant_pools!` raises `Apartment::FixtureLifecycleViolation` when any tenant pool in `Apartment.pool_manager` is currently pinned by fixtures. Outside test env, semantics are unchanged.
+In `Rails.env.test?`, `Apartment.reset_tenant_pools!` raises `Apartment::FixtureLifecycleViolation` when any tenant pool in `Apartment.pool_manager` is currently pinned: by Rails' transactional fixtures, or by a cleaning strategy that pins connections, such as the [`PinnedTransaction`](#databasecleaner-transaction-covers-one-connection) above. The guard sees the pin, not who took it, so the message names both. Outside test env, semantics are unchanged.
 
 ```text
 Apartment::FixtureLifecycleViolation: reset_tenant_pools! called while pool
-'acme:writing' is pinned by transactional fixtures. To cycle pools mid-suite,
-disable transactional fixtures for this test (use_transactional_tests = false)
-and clean up by deletion. See docs/testing.md.
+'acme:writing' is pinned, by Rails' transactional fixtures or by a test cleaner
+that pins connections (pin_connection!). Discarding a pinned pool breaks the
+test's rollback, so call reset_tenant_pools! after the pin is released: after
+the cleaner's clean step, or outside transactional fixtures
+(use_transactional_tests = false, cleaning up by deletion). See docs/testing.md,
+"Pool lifecycle in tests".
 ```
 
 The guard fires when a tenant pool already exists in the pool manager AND has been pinned. The common bootstrap path — `Apartment::TestFixtures` calling `reset_tenant_pools!` before `setup_shared_connection_pool` runs, no tenant pools tracked yet — is unaffected. If you hit the violation, the call is happening at the wrong time, not from the wrong place.
@@ -293,6 +296,7 @@ The guard fires when a tenant pool already exists in the pool manager AND has be
 What to do instead, depending on the call site:
 
 - **Cleanup hook in a cross-tenant spec** (the most common cause): the spec needs to cycle pools mid-suite. See ["Cycling pools mid-suite"](#cycling-pools-mid-suite) below for the documented opt-out recipe.
+- **Reset hook in a suite cleaned by a pinning strategy**: the reset runs before the cleaner unpins, most often as an `append_after` under an `around` cleaner. Place it as ["Pools of tenants created inside an example"](#pools-of-tenants-created-inside-an-example) shows.
 - **Suite bootstrap or teardown**: move the call out of any `before(:each)` / `after(:each)` that runs under transactional fixtures. `before(:suite)` and `after(:suite)` are safe; `before(:all)` and `after(:all)` are safe if `use_transactional_tests` is the default (Rails enrols the fixture tx per-example, not per-group).
 - **Production cleanup script that imports Rails**: not a real call site, but if it shows up, ensure the script runs outside `Rails.env.test?` or call the pool-manager's `clear` directly.
 

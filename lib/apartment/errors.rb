@@ -66,11 +66,13 @@ module Apartment
   class SchemaLoadError < ApartmentError; end
 
   # Raised when a pool-lifecycle API (e.g. {Apartment.reset_tenant_pools!})
-  # is invoked while Rails' transactional fixtures own one or more tenant
-  # pools. Discarding a pinned pool mid-fixture-tx leaves the next example's
-  # fixture-setup snapshot without those pools; the recreated pool has a
-  # fresh object identity that never enrols in the rollback. Test-env-scoped
-  # — production callers are unaffected.
+  # is invoked while a tenant pool is pinned (+ConnectionPool#pin_connection!+).
+  # Rails' transactional fixtures pin pools, and so can a test cleaner (a
+  # DatabaseCleaner strategy that pins each writing pool); the guard reads the
+  # pin, not who took it, so the message names both. Discarding a pinned pool
+  # mid-test leaves the next example's fixture-setup snapshot without it; the
+  # recreated pool has a fresh object identity that never enrols in the
+  # rollback. Test-env-scoped; production callers are unaffected.
   #
   # See docs/testing.md for the consumer-facing opt-out recipe and
   # docs/designs/fixture-pool-lifecycle.md for the failure-class design.
@@ -86,10 +88,13 @@ module Apartment
 
     def default_message
       pool_clause = @pool_key ? "pool '#{@pool_key}'" : 'a tenant pool'
-      "reset_tenant_pools! called while #{pool_clause} is pinned by " \
-        'transactional fixtures. To cycle pools mid-suite, disable ' \
-        'transactional fixtures for this test (use_transactional_tests = false) ' \
-        'and clean up by deletion. See docs/testing.md.'
+      "reset_tenant_pools! called while #{pool_clause} is pinned, by Rails' " \
+        'transactional fixtures or by a test cleaner that pins connections ' \
+        "(pin_connection!). Discarding a pinned pool breaks the test's rollback, " \
+        'so call reset_tenant_pools! after the pin is released: after the ' \
+        "cleaner's clean step, or outside transactional fixtures " \
+        '(use_transactional_tests = false, cleaning up by deletion). ' \
+        'See docs/testing.md, "Pool lifecycle in tests".'
     end
   end
 

@@ -161,7 +161,10 @@ RSpec.describe('v4 fixture pool lifecycle guards', :integration, # rubocop:disab
 
     expect(message).not_to(be_nil)
     expect(message).to(include("#{write_tenant}:writing"))
+    # Both owners of a pin, since the guard cannot tell which one holds it
     expect(message).to(include('transactional fixtures'))
+    expect(message).to(include('test cleaner that pins connections'))
+    expect(message).to(include('after the pin is released'))
     expect(message).to(include('use_transactional_tests = false'))
     expect(message).to(include('docs/testing.md'))
   end
@@ -307,6 +310,7 @@ RSpec.describe('v4 fixture pool lifecycle guards', :integration, # rubocop:disab
 
       expect(message).not_to(be_nil)
       expect(message).to(include("#{write_tenant}:reading"))
+      expect(message).to(include('test cleaner that pins connections'))
       expect(message).to(include('use_transactional_tests = false'))
     end
 
