@@ -5,12 +5,11 @@ require 'rails'
 module Apartment
   class Railtie < Rails::Railtie
     # After all initializers run: wire up Apartment if configured.
-    config.after_initialize do
+    config.after_initialize do |app|
       next unless Apartment.config
 
       # v4 requires fiber isolation for correct CurrentAttributes propagation.
-      if defined?(ActiveSupport::IsolatedExecutionState) &&
-         ActiveSupport::IsolatedExecutionState.isolation_level == :thread
+      if Apartment::Railtie.thread_isolation_warning?(app)
         warn '[Apartment] WARNING: ActiveSupport isolation_level is :thread. ' \
              'Apartment v4 requires :fiber for correct CurrentAttributes propagation. ' \
              'Set config.active_support.isolation_level = :fiber in your application config.'
@@ -198,6 +197,22 @@ module Apartment
     # Opt out with `config.reap_in_test = true`: a deployment whose processes
     # can run under Rails.env.test? semantics (and must keep reaping) then needs
     # no boot guard around RAILS_ENV to avoid silently leaking connections.
+    # Whether the app runs ActiveSupport's execution state per thread, which
+    # v4 warns about at boot. Rails applies
+    # config.active_support.isolation_level in an after_initialize hook of its
+    # own, which the active_support.isolation_level initializer registers after
+    # this Railtie's (registered when the gem loads), so
+    # IsolatedExecutionState.isolation_level still reads :thread here in an app
+    # that set :fiber. The app's setting decides; the current level is the
+    # fallback for an app that sets none (Rails then keeps :thread). Class
+    # method for testability.
+    def self.thread_isolation_warning?(app)
+      return false unless defined?(ActiveSupport::IsolatedExecutionState)
+
+      level = app.config.active_support.isolation_level || ActiveSupport::IsolatedExecutionState.isolation_level
+      level == :thread
+    end
+
     def self.deactivate_pool_reaper_in_test_env!
       return unless Rails.env.test?
       return if Apartment.config&.reap_in_test
