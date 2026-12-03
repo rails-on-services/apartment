@@ -338,7 +338,13 @@ Apartment::Adapters::AbstractAdapter.set_callback :switch, :after do |_adapter|
 end
 ```
 
-A callback that halts the chain (a `:before` callback that throws `:abort`, an `:around` callback that does not yield) stops the switch: `switch`, `switch!`, `reset` and `with_default_tenant` raise `Apartment::TenantSwitchHalted` without running their block, rather than run it under the previous tenant. On the way out of a block the previous tenant is restored regardless. If a `:before` callback raises on entering a block, the tenant does not change and the block's exit callbacks do not run; a callback that raises during a reset is reported through `ActiveSupport.error_reporter` and the reset still completes. A switch issues no SQL, so neither do the callbacks unless they query. When no `:switch` callback is set, a switch does not touch the adapter at all.
+A callback that halts the chain (a `:before` callback that throws `:abort`, an `:around` callback that does not yield) stops the switch: `switch`, `switch!`, `reset` and `with_default_tenant` raise `Apartment::TenantSwitchHalted` without running their block, rather than run it under the previous tenant. So does an `:after` callback that leaves another tenant current (one that calls `switch!` or resets `Apartment::Current`): the previous tenant is put back, running the leave callbacks, and the error's `current` names the tenant the callback left. Names compare as strings, so a Symbol tenant is entered as usual. On the way out of a block the previous tenant is restored regardless. If a `:before` callback raises on entering a block, the tenant does not change and the block's exit callbacks do not run; a callback that raises during a reset is reported through `ActiveSupport.error_reporter` and the reset still completes. A switch issues no SQL, so neither do the callbacks unless they query. When no `:switch` callback is set, a switch does not touch the adapter at all.
+
+Three limits come with running callbacks on every change of tenant:
+
+- Leaving a tenant can't be vetoed. A halt or raise on the way out still restores the previous tenant, but `:after` callbacks that clear context such as `Time.zone` don't run.
+- Callbacks see only changes made through `Apartment::Tenant` or a reset of `Apartment::Current`; assigning `Apartment::Current.tenant` directly skips them. When Rails pushes a fresh `ActiveSupport::ExecutionContext` while a tenant is set (a job performed through the test adapter's `perform_enqueued_jobs`, for one), `Current` is swapped rather than reset, so no callback runs going in or when the outer context comes back.
+- Apartment's own `create`, `seed` and `migrate` switch tenants too, so an `:after` callback that queries tenant tables can run before they exist or are migrated, as in v3. Guard such queries.
 
 ## Migrations
 

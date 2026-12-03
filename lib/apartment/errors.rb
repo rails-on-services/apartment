@@ -155,16 +155,39 @@ module Apartment
   end
 
   # Raised by Apartment::Tenant.switch, switch!, reset and with_default_tenant
-  # when a :switch callback halts the change of tenant (a :before callback that
-  # throws :abort, an :around callback that does not yield). The tenant did not
-  # change, so the caller's block does not run: it would otherwise run under the
-  # previous tenant.
+  # when a :switch callback stops the change of tenant: it halts the chain (a
+  # :before callback that throws :abort, an :around callback that does not
+  # yield), or leaves another tenant current (an :after callback that calls
+  # switch! or resets Apartment::Current). The caller's block does not run: it
+  # would otherwise run under the wrong tenant. When a callback changed the
+  # tenant, +current+ is the tenant it left in place and +changed?+ is true; the
+  # previous tenant has been restored by the time this reaches the caller.
   class TenantSwitchHalted < ApartmentError
-    attr_reader :tenant
+    NOT_CHANGED = Object.new.freeze
+    private_constant :NOT_CHANGED
 
-    def initialize(tenant = nil)
+    attr_reader :tenant, :current
+
+    def initialize(tenant = nil, current: NOT_CHANGED)
       @tenant = tenant
-      super("A :switch callback halted the switch to tenant '#{tenant}'; the tenant did not change.")
+      @changed = !current.equal?(NOT_CHANGED)
+      @current = @changed ? current : nil
+      super(@changed ? changed_message : halted_message)
+    end
+
+    def changed?
+      @changed
+    end
+
+    private
+
+    def halted_message
+      "A :switch callback halted the switch to tenant '#{@tenant}'; the tenant did not change."
+    end
+
+    def changed_message
+      shown = @current.nil? ? 'no tenant' : "tenant '#{@current}'"
+      "A :switch callback left #{shown} current instead of tenant '#{@tenant}'; the previous tenant was restored."
     end
   end
 end

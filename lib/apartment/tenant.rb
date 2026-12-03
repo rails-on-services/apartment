@@ -2,6 +2,10 @@
 
 module Apartment
   module Tenant # rubocop:disable Metrics/ModuleLength
+    # IsolatedExecutionState key set while a reset of Current runs the leave
+    # callbacks (see leave_tenant_on_reset).
+    LEAVING_ON_RESET = :apartment_leaving_tenant_on_reset
+
     class << self # rubocop:disable Metrics/ClassLength
       # Switch to a tenant for the duration of the block.
       # Guaranteed cleanup via ensure — tenant context is always restored.
@@ -35,14 +39,27 @@ module Apartment
       end
 
       # Direct switch without block. Discouraged — prefer switch with block.
+      #
+      # When an :after callback leaves another tenant current, the previous
+      # tenant is put back, running the leave callbacks as a block's exit does
+      # so context the entry callbacks loaded is cleared, and
+      # TenantSwitchHalted is raised.
       def switch!(tenant)
+        previous = Current.tenant
+        previous_tenant = Current.previous_tenant
+        callbacks = switch_callbacks?
         entered = false
-        run_switch_callbacks(switch_callbacks?) do
-          Current.previous_tenant = Current.tenant
+        run_switch_callbacks(callbacks) do
+          Current.previous_tenant = previous
           Current.tenant = tenant
           entered = true
         end
-        ensure_entered!(entered, tenant)
+        begin
+          ensure_entered!(entered, tenant)
+        rescue TenantSwitchHalted
+          restore_tenant(previous, callbacks: callbacks, previous_tenant: previous_tenant) if entered
+          raise
+        end
       end
 
       # Current tenant name.
@@ -414,12 +431,25 @@ module Apartment
       # tenant set: a :before callback sees the tenant being left, an :after
       # callback none. A raising callback is reported, not raised, so the reset
       # still clears every attribute at the execution boundary.
+      #
+      # A callback that resets Current itself re-enters this through the
+      # before_reset hook while the tenant is still set; the flag ends that
+      # recursion there, and that inner reset clears the attributes. It lives in
+      # IsolatedExecutionState, not on Current, because the reset it guards
+      # would clear an attribute, and a fresh execution context swaps Current
+      # out. Only the call that set it clears it.
       def leave_tenant_on_reset
-        return if Current.tenant.nil? || !switch_callbacks?
+        return if Current.tenant.nil? || ActiveSupport::IsolatedExecutionState[LEAVING_ON_RESET]
+        return unless switch_callbacks?
 
-        run_switch_callbacks(true) do
-          Current.tenant = nil
-          Current.previous_tenant = nil
+        ActiveSupport::IsolatedExecutionState[LEAVING_ON_RESET] = true
+        begin
+          run_switch_callbacks(true) do
+            Current.tenant = nil
+            Current.previous_tenant = nil
+          end
+        ensure
+          ActiveSupport::IsolatedExecutionState.delete(LEAVING_ON_RESET)
         end
       rescue StandardError => e
         ActiveSupport.error_reporter.report(e, handled: true, source: 'apartment')
@@ -440,12 +470,18 @@ module Apartment
 
       # A :switch callback can halt the change of tenant without raising (a
       # :before callback that throws :abort, an :around callback that does not
-      # yield). Entering a tenant raises then rather than run the caller's work
-      # under the previous tenant. Leaving needs no check: restore_tenant assigns
-      # the previous tenant again after the callbacks, and a reset of Current
-      # clears every attribute after leave_tenant_on_reset.
+      # yield), or leave another tenant current (an :after callback that calls
+      # switch! or resets Apartment::Current). Entering a tenant raises then
+      # rather than run the caller's work under the wrong tenant. Names compare
+      # as strings, as with_default_tenant's fast path does. Leaving needs no
+      # check: restore_tenant assigns the previous tenant again after the
+      # callbacks, and a reset of Current clears every attribute after
+      # leave_tenant_on_reset.
       def ensure_entered!(entered, tenant)
         raise(TenantSwitchHalted, tenant) unless entered
+        return if Current.tenant.to_s == tenant.to_s
+
+        raise(TenantSwitchHalted.new(tenant, current: Current.tenant))
       end
 
       # Scans the adapter classes first, so a switch never resolves the adapter
@@ -460,19 +496,21 @@ module Apartment
         current.is_a?(base) && !current.class.__callbacks[:switch].empty?
       end
 
-      # Leaves the tenant on the way out of a block switch. The assignment is
+      # Leaves the tenant on the way out of a block switch, and out of a switch!
+      # whose :after callback left another tenant current. The assignment is
       # repeated after the callbacks so a raising callback cannot leave the
-      # block's tenant in place. +callbacks+ is false when entering never
+      # entered tenant in place. +callbacks+ is false when entering never
       # completed (a :before callback raised): the tenant never changed, so
-      # there is nothing to leave.
-      def restore_tenant(previous, callbacks:)
+      # there is nothing to leave. +previous_tenant+ is what switch! found
+      # there; a block's scope always ends with nil.
+      def restore_tenant(previous, callbacks:, previous_tenant: nil)
         run_switch_callbacks(callbacks) do
           Current.tenant = previous
-          Current.previous_tenant = nil
+          Current.previous_tenant = previous_tenant
         end
       ensure
         Current.tenant = previous
-        Current.previous_tenant = nil
+        Current.previous_tenant = previous_tenant
       end
 
       def adapter
