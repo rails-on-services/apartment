@@ -189,6 +189,9 @@ module Apartment
         @admission_controller.admit!(tenant_key)
         new_pool = yield
         @pools[tenant_key] = new_pool
+        # Stamped under the lock that inserted it, unlike the uncapped path, so a
+        # later admission never counts this pool in current while its LRU scan,
+        # which reads timestamps, cannot see it.
         touch_and_return(tenant_key, new_pool)
       end
       instrument_pool_create(tenant_key)
