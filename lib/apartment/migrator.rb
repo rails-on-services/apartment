@@ -269,22 +269,6 @@ module Apartment
       conn.instance_variable_set(ADVISORY_LOCKS_IVAR, original) if conn&.instance_variable_defined?(ADVISORY_LOCKS_IVAR)
     end
 
-    # Emit the failure event without letting a raising subscriber break the
-    # Migrator's non-raising contract: the failed Result MUST still be returned.
-    # ActiveSupport::Notifications propagates subscriber exceptions through
-    # instrument (verified against AS 8.0), and this fires from inside a rescue
-    # block, so an un-isolated call would convert a captured per-tenant failure
-    # into an unhandled raise out of #run.
-    #
-    # Scope of the guarantee: a subscriber raising a StandardError is swallowed
-    # and warned. Process-control exceptions (SystemExit, SignalException /
-    # Interrupt) are deliberately NOT rescued — they must propagate so exit and
-    # Ctrl-C still work mid-migration; a subscriber raising a bare Exception
-    # subclass is itself a bug (Ruby errors should descend from StandardError).
-    # The warn is nested-rescued so a broken $stderr (IOError is a StandardError)
-    # cannot re-escape the handler. Success-path instrumentation is left
-    # un-isolated by design — only the failure path carries the hard no-raise
-    # guarantee, and swallowing there would mask real subscriber bugs.
     # Best-effort release of THIS worker's lease on the tenant pool, so the
     # finished pool is no longer in_use? and becomes admission-evictable.
     # Targeted (not handler-wide clear_active_connections!) so the shared
@@ -292,8 +276,8 @@ module Apartment
     # context, do not release a caller's other leases. A release failure must
     # never mask the migration error or the returned Result, so it is swallowed
     # and warned; the warn is nested-rescued because a broken $stderr raises
-    # IOError (a StandardError) — the same guard instrument_failure applies to
-    # its own warn. See docs/designs/v4-migrator-per-tenant-connection-release.md.
+    # IOError (a StandardError) — the same guard Instrumentation.instrument_isolated
+    # applies to its own warn. See docs/designs/v4-migrator-per-tenant-connection-release.md.
     def release_tenant_pool_connection(tenant, pool)
       pool&.release_connection
     rescue StandardError => e
@@ -304,16 +288,14 @@ module Apartment
       end
     end
 
+    # Emit the failure event without letting a raising subscriber break the
+    # Migrator's non-raising contract: the failed Result MUST still be returned.
+    # This fires from inside a rescue block, so a subscriber's raise would turn a
+    # captured per-tenant failure into an unhandled raise out of #run.
+    # instrument_isolated warns a StandardError instead and lets process-control
+    # exceptions through, so exit and Ctrl-C still work mid-migration.
     def instrument_failure(tenant, error, duration)
-      Instrumentation.instrument(:migrate_tenant_failed, tenant: tenant, error: error, duration: duration)
-    rescue StandardError => e
-      # Nested rescue: a sibling `rescue` on this method would NOT catch an
-      # exception raised by warn (a broken $stderr), so the warn gets its own.
-      begin
-        warn "[Apartment::Migrator] migrate_tenant_failed subscriber raised #{e.class}: #{e.message}"
-      rescue StandardError
-        nil
-      end
+      Instrumentation.instrument_isolated(:migrate_tenant_failed, tenant: tenant, error: error, duration: duration)
     end
 
     def monotonic_now

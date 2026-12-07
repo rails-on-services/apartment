@@ -331,13 +331,14 @@ RSpec.describe(Apartment::Migrator) do
       ActiveSupport::Notifications.subscribe('migrate_tenant_failed.apartment') { raise('subscriber blew up') }
 
       migrator = described_class.new(threads: 0)
-      allow(migrator).to(receive(:warn))
+      allow(Apartment::Instrumentation).to(receive(:warn))
 
       result = nil
       expect { result = migrator.send(:migrate_tenant, 'acme') }.not_to(raise_error)
       expect(result.status).to(eq(:failed))
       expect(result.error.message).to(eq('boom'))
-      expect(migrator).to(have_received(:warn).with(/subscriber raised/i))
+      expect(Apartment::Instrumentation).to(have_received(:warn)
+        .with(/migrate_tenant_failed\.apartment subscriber raised RuntimeError: subscriber blew up/))
     ensure
       ActiveSupport::Notifications.unsubscribe('migrate_tenant_failed.apartment')
     end
