@@ -17,11 +17,12 @@ module Apartment
         result
       end
 
-      # Like #switch, except the tenant outlives the block: it stays entered
-      # until the returned release callable runs. If the block raises, the
-      # previous tenant is restored before the error propagates. This is for a
-      # scope that ends in a callback rather than a block return: the elevator
-      # holds a request's tenant until Rack closes the response body, because a
+      # Like #switch, except the tenant outlives the block: it stays entered,
+      # and the tenant=… log tag stays pushed, until the returned release
+      # callable runs. If the block raises, the previous tenant is restored and
+      # the tag removed before the error propagates. This is for a scope that
+      # ends in a callback rather than a block return: the elevator holds a
+      # request's tenant until Rack closes the response body, because a
       # streamed body runs after the middleware stack has returned. Application
       # code uses #switch.
       #
@@ -34,15 +35,17 @@ module Apartment
         guard_default_tenant_switch!(tenant)
 
         previous = Current.tenant
+        pop_log_tag = push_tenant_log_tag(tenant)
         release = lambda do
           Current.tenant = previous
           Current.previous_tenant = nil
+          pop_log_tag&.call
         end
         returned = false
         begin
           Current.tenant = tenant
           Current.previous_tenant = previous
-          result = tagged_logging? ? Rails.logger.tagged("tenant=#{tenant}", &block) : yield
+          result = yield
           returned = true
         ensure
           release.call unless returned
@@ -418,9 +421,28 @@ module Apartment
           raise(ConfigurationError, 'Apartment adapter not configured. Call Apartment.configure first.')
       end
 
+      # Tag Rails.logger with the tenant and return the callable that removes
+      # the tag, or nil when tagging is off. The tag lasts as long as the tenant
+      # does: #switch removes it when its block returns, the elevator when Rack
+      # closes the response body, so lines a streamed body logs keep it. This is
+      # the push_tags/pop_tags pair Rails::Rack::Logger uses to keep its request
+      # tags until the body closes. The block form of #tagged cannot outlive its
+      # block, and through a BroadcastLogger with two tagged loggers it runs the
+      # block once per logger. pop_tags goes to the logger that was tagged, even
+      # if Rails.logger is reassigned in between; like #switch_and_hold's
+      # release, it must run on the thread or fiber that pushed, since the tag
+      # stack lives in ActiveSupport::IsolatedExecutionState.
+      def push_tenant_log_tag(tenant)
+        return unless tagged_logging?
+
+        logger = Rails.logger
+        logger.push_tags("tenant=#{tenant}")
+        -> { logger.pop_tags(1) }
+      end
+
       def tagged_logging?
-        Apartment.config&.active_record_log &&
-          defined?(Rails) && Rails.logger.respond_to?(:tagged)
+        Apartment.config&.active_record_log && defined?(Rails) &&
+          Rails.logger.respond_to?(:push_tags) && Rails.logger.respond_to?(:pop_tags)
       end
 
       # Resolve config.excluded_models strings into pinned model registrations.

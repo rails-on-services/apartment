@@ -94,6 +94,8 @@ A Rack server iterates the response body after the whole middleware stack has re
 
 If the application raises, the tenant is restored before the error leaves the elevator, so it never bleeds into error handling or the next request.
 
+The `tenant=` log tag (`active_record_log`) lasts as long as the tenant: lines logged while the body streams carry it, and closing the body removes it.
+
 ### Why Rack::Request Object?
 
 Standard interface. Access to host, headers, session, cookies. Database-independent.
@@ -106,7 +108,7 @@ Standard interface. Access to host, headers, session, cookies. Database-independ
 3. Calls `parse_tenant_name(request)` - strategy determines tenant
 4. Calls `Apartment::Tenant.switch_and_hold(tenant) { @app.call(env) }`, which enters the tenant and leaves it entered when the app returns
 5. Application processes in tenant context
-6. Wraps the response body in a `Rack::BodyProxy`; the server iterates the body (still in the tenant) and closes it, and the close restores the previous tenant
+6. Wraps the response body in a `Rack::BodyProxy`; the server iterates the body (still in the tenant) and closes it, and the close restores the previous tenant and removes the `tenant=` log tag
 
 **Critical**: if the application raises in step 5, the tenant is restored before the error propagates. Why? Prevent tenant leakage.
 
