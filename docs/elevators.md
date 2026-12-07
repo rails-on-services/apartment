@@ -96,6 +96,8 @@ If the application raises, the tenant is restored before the error leaves the el
 
 The `tenant=` log tag (`active_record_log`) lasts as long as the tenant: lines logged while the body streams carry it, and closing the body removes it.
 
+**The body must be closed on the thread or fiber that called the app.** Closing it restores the tenant for whichever thread or fiber runs the close: `Apartment::Current`, like every `CurrentAttributes`, and the log tag both live in `ActiveSupport::IsolatedExecutionState`, which is per thread under `:thread` isolation and per fiber under `:fiber`. Puma calls the app and closes the body on the same thread. A server that closed the body on another fiber would, under `:fiber` isolation, restore that fiber's tenant and leave the request's own entered. Rails' Executor has the same requirement, since its state is per thread or fiber too and it completes when the response finishes, as do the request log tags `Rails::Rack::Logger` pushes.
+
 ### Why Rack::Request Object?
 
 Standard interface. Access to host, headers, session, cookies. Database-independent.
@@ -108,7 +110,7 @@ Standard interface. Access to host, headers, session, cookies. Database-independ
 3. Calls `parse_tenant_name(request)` - strategy determines tenant
 4. Calls `Apartment::Tenant.switch_and_hold(tenant) { @app.call(env) }`, which enters the tenant and leaves it entered when the app returns
 5. Application processes in tenant context
-6. Wraps the response body in a `Rack::BodyProxy`; the server iterates the body (still in the tenant) and closes it, and the close restores the previous tenant and removes the `tenant=` log tag
+6. Wraps the response body in a `Rack::BodyProxy`; the server iterates the body (still in the tenant) and closes it on the same thread or fiber, and the close restores the previous tenant and removes the `tenant=` log tag
 
 **Critical**: if the application raises in step 5, the tenant is restored before the error propagates. Why? Prevent tenant leakage.
 

@@ -58,6 +58,17 @@ module Apartment
       # not-found path — turning a lingering-drop 500 into a 404. Any other
       # error, including an app-raised one, re-raises untouched. Adapters that
       # declare no failsafe error classes skip the rescue entirely.
+      #
+      # The rescue covers the app's call only, not the response body. A body
+      # the server iterates after this method has returned (a lazy body, an
+      # ActionController::Live stream) can hit the same "container gone" error,
+      # but it raises from the body's #each, outside this rescue: it reaches
+      # the server as is, and the validator's positive is not evicted for it.
+      # That is deliberate. By then the status and headers have gone up the
+      # stack, and the server may have sent them, so a 404 can no longer
+      # replace the response. The stale positive goes when the built-in
+      # validator next rebuilds (on a TTL), or when a later request hits the
+      # error inside the app's call.
       def switch_with_failsafe(tenant, request, &)
         adapter = resolve_adapter
         classes = adapter&.failsafe_error_classes
