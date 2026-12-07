@@ -168,8 +168,8 @@ Configure `config.tenant_not_found_handler` for a custom not-found response inst
 
 The built-in validator answers from `tenants_provider`, not from the database, so it says whether a name is in your tenant list, not whether its schema or database exists:
 
-- It caches the names in memory for 5 minutes; the first lookup after that reloads them from `tenants_provider`.
-- A name it doesn't know triggers a reload, at most once every 5 seconds per process, so a tenant created by another process is usually recognised within seconds. A request that arrives just after another reload can still be rejected until the next one.
+- It caches the names in memory for 5 minutes. The first lookup after that calls `tenants_provider` inline to reload them, and other requests use the old list until it finishes.
+- A name it doesn't know triggers a reload, at most once every 5 seconds per process, so a tenant created by another process is usually recognised within seconds. A request that arrives during or just after another reload can still be rejected until the next one.
 - `Tenant.create` and `Tenant.drop` update it at once in the process that ran them.
 - While `tenants_provider` raises, or returns something that isn't Enumerable, it fails open: every name is valid, each failed reload logs an error, and it retries every 5 seconds.
 - The default tenant is valid only if `tenants_provider` lists it. The elevator skips validation for the default tenant, so code that calls `Apartment.tenant_validator` directly has to exempt it too (see [Tenant API](#tenant-api)).
