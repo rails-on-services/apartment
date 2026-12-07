@@ -88,12 +88,14 @@ module Apartment
 
     def default_message
       pool_clause = @pool_key ? "pool '#{@pool_key}'" : 'a tenant pool'
-      "reset_tenant_pools! called while #{pool_clause} is pinned, by Rails' " \
-        'transactional fixtures or by a test cleaner that pins connections ' \
-        "(pin_connection!). Discarding a pinned pool breaks the test's rollback, " \
+      "reset_tenant_pools! called while #{pool_clause} is pinned (by Rails' " \
+        'transactional fixtures, or by a test cleaner that pins connections ' \
+        "with pin_connection!). Discarding a pinned pool breaks the test's rollback, " \
         'so call reset_tenant_pools! after the pin is released: after the ' \
         "cleaner's clean step, or outside transactional fixtures " \
         '(use_transactional_tests = false, cleaning up by deletion). ' \
+        'A pin left by an earlier example whose cleaner never ran its clean step ' \
+        'is never released; fix that example instead. ' \
         'See docs/testing.md, "Pool lifecycle in tests".'
     end
   end

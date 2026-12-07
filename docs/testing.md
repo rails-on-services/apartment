@@ -283,12 +283,13 @@ In `Rails.env.test?`, `Apartment.reset_tenant_pools!` raises `Apartment::Fixture
 
 ```text
 Apartment::FixtureLifecycleViolation: reset_tenant_pools! called while pool
-'acme:writing' is pinned, by Rails' transactional fixtures or by a test cleaner
-that pins connections (pin_connection!). Discarding a pinned pool breaks the
+'acme:writing' is pinned (by Rails' transactional fixtures, or by a test cleaner
+that pins connections with pin_connection!). Discarding a pinned pool breaks the
 test's rollback, so call reset_tenant_pools! after the pin is released: after
 the cleaner's clean step, or outside transactional fixtures
-(use_transactional_tests = false, cleaning up by deletion). See docs/testing.md,
-"Pool lifecycle in tests".
+(use_transactional_tests = false, cleaning up by deletion). A pin left by an
+earlier example whose cleaner never ran its clean step is never released; fix
+that example instead. See docs/testing.md, "Pool lifecycle in tests".
 ```
 
 The guard fires when a tenant pool already exists in the pool manager AND has been pinned. The common bootstrap path — `Apartment::TestFixtures` calling `reset_tenant_pools!` before `setup_shared_connection_pool` runs, no tenant pools tracked yet — is unaffected. If you hit the violation, the call is happening at the wrong time, not from the wrong place.
