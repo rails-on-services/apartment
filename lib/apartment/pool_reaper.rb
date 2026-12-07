@@ -188,8 +188,11 @@ module Apartment
 
         pool = @pool_manager.peek(tenant)
         if (reason = protection_reason(pool))
+          # Classify before counting either: a raise here reaches the rescue
+          # below with neither tally moved, so the breakdown cannot fall short.
+          kind = in_use_kind(pool) if reason == :in_use
           skipped[reason] += 1
-          in_use_breakdown[in_use_kind(pool)] += 1 if reason == :in_use
+          in_use_breakdown[kind] += 1 if kind
           next
         end
 
@@ -287,7 +290,10 @@ module Apartment
     # connection is still leased, while a lease with no transaction open is what
     # a fan-out that never releases leaves behind. Called only on a pool that
     # protection_reason classed :in_use, so it always answers one of the two.
+    # The respond_to? guard matches instrument_skip's.
     def in_use_kind(pool)
+      return :leased unless pool.respond_to?(:connections)
+
       in_transaction = pool.connections.any? do |conn|
         conn.respond_to?(:open_transactions) && conn.open_transactions.positive?
       end

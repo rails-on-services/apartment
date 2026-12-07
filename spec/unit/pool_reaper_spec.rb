@@ -748,6 +748,40 @@ RSpec.describe(Apartment::PoolReaper) do
         ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
       end
 
+      # A pool torn down between the protection check and the classification: its
+      # connections answer once (leased, so protection_reason says :in_use) and
+      # raise after. The per-candidate rescue drops it from the scan, so it must
+      # drop out of both tallies. Counting it in skipped[:in_use] before
+      # classifying left in_use_breakdown one short of in_use.
+      it 'keeps in_use_breakdown summing to in_use when classifying a candidate raises' do
+        conn = Object.new
+        conn.define_singleton_method(:in_use?) { true }
+        conn.define_singleton_method(:open_transactions) { 0 }
+        reads = 0
+        torn = Object.new
+        torn.define_singleton_method(:connections) do
+          reads += 1
+          raise('pool torn down') if reads > 1
+
+          [conn]
+        end
+        pool_manager.fetch_or_create('torn_c') { torn }
+        stamp('torn_c', 400)
+
+        events = Concurrent::Array.new
+        ActiveSupport::Notifications.subscribe('cap_unmet.apartment') { |e| events << e }
+        allow(reaper).to(receive(:warn))
+
+        reaper.admit!('incoming')
+
+        payload = events.last.payload
+        expect(payload[:in_use_breakdown].values.sum).to(eq(payload[:skipped][:in_use]))
+        expect(payload[:skipped]).to(eq({ pinned: 0, in_use: 2, default: 0 }))
+        expect(reaper).to(have_received(:warn).with(/torn_c.*pool torn down/))
+      ensure
+        ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
+      end
+
       # Pins the reset. `skipped ||= {}` (accumulating across passes) leaves
       # every other example in this file green, so without this one the
       # semantics are free to drift. Accumulating would count each protected
