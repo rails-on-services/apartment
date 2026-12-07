@@ -198,9 +198,10 @@ module Apartment
     # Fired once per cold create, after the pool is tracked and outside the
     # creation lock (the map's write lock uncapped, @create_mutex capped): a
     # subscriber can read stats or resolve another pool, and a slow one does not
-    # hold up every other creator. +tenant:+ is the pool key, as on evict.
+    # hold up every other creator. +tenant:+ is the pool key, as on evict. A
+    # raising subscriber is warned, not raised: the pool is already tracked.
     def instrument_pool_create(tenant_key)
-      Instrumentation.instrument(:pool_create, tenant: tenant_key)
+      Instrumentation.instrument_isolated(:pool_create, tenant: tenant_key)
     end
 
     def touch_and_return(tenant_key, pool)

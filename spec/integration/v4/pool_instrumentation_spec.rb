@@ -95,4 +95,19 @@ RSpec.describe('v4 pool instrumentation', :integration) do
     role = ActiveRecord::Base.current_role
     expect(pool_creates).to(eq(within_cap.map { |t| Apartment.pool_key(t, role) }))
   end
+
+  # The pool is built and tracked before pool_create fires, so a raising
+  # subscriber has nothing to undo. Propagated, it failed the first query in a
+  # cold tenant, relabelled by connection_pool as a tenant-resolution failure.
+  it 'does not fail the first query in a cold tenant when a pool_create subscriber raises' do
+    allow(Apartment::Instrumentation).to(receive(:warn))
+    @subscribers << ActiveSupport::Notifications.subscribe('pool_create.apartment') { raise('subscriber blew up') }
+
+    value = Apartment::Tenant.switch(test_tenants.first) do
+      ActiveRecord::Base.connection_pool.with_connection { |conn| conn.select_value('SELECT 1') }
+    end
+
+    expect(value).to(eq(1))
+    expect(Apartment::Instrumentation).to(have_received(:warn).with(/pool_create\.apartment subscriber raised/))
+  end
 end

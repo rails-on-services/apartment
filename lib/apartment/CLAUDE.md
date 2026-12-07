@@ -30,7 +30,7 @@ lib/apartment/
 ├── config.rb              # Configuration with validate!/freeze!
 ├── current.rb             # Fiber-safe tenant context (CurrentAttributes)
 ├── errors.rb              # Exception hierarchy
-├── instrumentation.rb     # ActiveSupport::Notifications wrapper
+├── instrumentation.rb     # ActiveSupport::Notifications wrapper; instrument_isolated warns a subscriber's error instead of raising it
 ├── migration_role.rb      # Runs a block on config.ddl_role (shared by Migrator, CLI, adapters)
 ├── migrator.rb            # Migration orchestrator: sequential/parallel, Result/MigrationRun value objects
 ├── pool_manager.rb        # Concurrent::Map pool cache with monotonic timestamps
@@ -66,7 +66,7 @@ lib/apartment/
 
 ### pool_manager.rb — Pool Cache
 
-`Concurrent::Map` storing connection pools by tenant key. Monotonic clock timestamps for idle/LRU tracking. `stats_for` returns `{ seconds_idle: N }`. `clear` disconnects all pools before clearing. When a pool budget is configured (`max_tenant_pools` and/or `max_tenant_connections`, resolved by `Config#effective_pool_budget`; `max_total_connections` is the deprecated alias of `max_tenant_pools`), `Apartment.configure` wires an `admission_controller` (the reaper) so cold creates route through a serialized, capacity-bounded path; otherwise the lock-free `compute_if_absent` fast path is used. See `docs/designs/pool-connection-budget.md` and `docs/designs/pool-admission-control.md`. Both paths emit `pool_create.apartment` once per cold create, after the pool is tracked and **outside** the creation lock (the map's write lock uncapped, `@create_mutex` capped) — a subscriber that resolves another pool under either lock raises `ThreadError: deadlock; recursive locking`, and a spec pins it.
+`Concurrent::Map` storing connection pools by tenant key. Monotonic clock timestamps for idle/LRU tracking. `stats_for` returns `{ seconds_idle: N }`. `clear` disconnects all pools before clearing. When a pool budget is configured (`max_tenant_pools` and/or `max_tenant_connections`, resolved by `Config#effective_pool_budget`; `max_total_connections` is the deprecated alias of `max_tenant_pools`), `Apartment.configure` wires an `admission_controller` (the reaper) so cold creates route through a serialized, capacity-bounded path; otherwise the lock-free `compute_if_absent` fast path is used. See `docs/designs/pool-connection-budget.md` and `docs/designs/pool-admission-control.md`. Both paths emit `pool_create.apartment` once per cold create, after the pool is tracked and **outside** the creation lock (the map's write lock uncapped, `@create_mutex` capped) — a subscriber that resolves another pool under either lock raises `ThreadError: deadlock; recursive locking`, and a spec pins it. The emit goes through `Instrumentation.instrument_isolated`, as do `PoolReaper`'s `evict` and `cap_unmet`: ActiveSupport re-raises a subscriber's error into the instrumenter, and each of the three fires after its change has happened, so a raise there would only fail the request's first query in a cold tenant (or the admission scan, or the reaper pass) without undoing anything. It is warned instead, `Migrator#instrument_failure`'s convention; every other event still raises.
 
 ### patches/connection_registry.rb — AR Registry Serialization
 

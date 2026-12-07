@@ -607,6 +607,28 @@ RSpec.describe(Apartment::PoolReaper) do
       expect(pool_manager.stats[:total_pools]).to(be < 2)
     end
 
+    # evict fires after the pool is gone. When a raising subscriber propagated,
+    # the scan's per-candidate rescue swallowed it after the eviction had
+    # happened and moved on to the next candidate, so one admission evicted
+    # every idle pool instead of the one it needed (and skipped on_evict).
+    it 'evicts only what it needs when an evict subscriber raises' do
+      allow(Apartment::Instrumentation).to(receive(:warn))
+      ActiveSupport::Notifications.subscribe('evict.apartment') { raise('subscriber blew up') }
+      pool_manager.fetch_or_create('old') { 'pool_old' }
+      stamp('old', 300)
+      pool_manager.fetch_or_create('recent') { 'pool_recent' }
+      stamp('recent', 10)
+
+      reaper.admit!('incoming')
+
+      expect(pool_manager.tracked?('recent')).to(be(true))
+      expect(pool_manager.tracked?('old')).to(be(false))
+      expect(disconnect_calls).to(eq(['old']))
+      expect(Apartment::Instrumentation).to(have_received(:warn).with(/evict\.apartment subscriber raised/))
+    ensure
+      ActiveSupport::Notifications.unsubscribe('evict.apartment')
+    end
+
     it 'drains prior overflow until strictly below the cap' do
       4.times do |i|
         pool_manager.fetch_or_create("t#{i}") { "p#{i}" }
@@ -668,6 +690,18 @@ RSpec.describe(Apartment::PoolReaper) do
         cap_event = events.last
         expect(cap_event).not_to(be_nil)
         expect(cap_event.payload).to(include(max_total: 2))
+      ensure
+        ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
+      end
+
+      # :evict_idle allows the breach; a raising subscriber must not turn the
+      # soft cap into a failed admission for the request that hit it.
+      it 'with :evict_idle still admits when a cap_unmet subscriber raises' do
+        allow(Apartment::Instrumentation).to(receive(:warn))
+        ActiveSupport::Notifications.subscribe('cap_unmet.apartment') { raise('subscriber blew up') }
+
+        expect { reaper.admit!('incoming') }.not_to(raise_error)
+        expect(Apartment::Instrumentation).to(have_received(:warn).with(/cap_unmet\.apartment subscriber raised/))
       ensure
         ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
       end

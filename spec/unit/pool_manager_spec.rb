@@ -122,6 +122,20 @@ RSpec.describe(Apartment::PoolManager) do
         expect(events).to(be_empty)
       end
 
+      # The pool is built and tracked by the time the event fires, so a raise
+      # there could not undo the create; it would only fail the caller's first
+      # query in the tenant. The error is warned instead.
+      it 'returns the tracked pool when a subscriber raises' do
+        allow(Apartment::Instrumentation).to(receive(:warn))
+        raising = ActiveSupport::Notifications.subscribe('pool_create.apartment') { raise('subscriber blew up') }
+
+        expect(manager.fetch_or_create('acme:writing') { 'pool' }).to(eq('pool'))
+        expect(manager.tracked?('acme:writing')).to(be(true))
+        expect(Apartment::Instrumentation).to(have_received(:warn).with(/pool_create\.apartment subscriber raised/))
+      ensure
+        ActiveSupport::Notifications.unsubscribe(raising)
+      end
+
       # Fired outside the creation lock (the map's write lock uncapped,
       # @create_mutex capped): a subscriber that resolves another pool would
       # otherwise raise ThreadError on a recursive lock, and a slow one would

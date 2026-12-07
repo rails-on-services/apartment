@@ -28,6 +28,8 @@ All events are namespaced `<name>.apartment` and published through
 | `migrate_tenant.apartment` | After migrations run for one tenant (or the primary) | `tenant:`, `versions:` (array of migration version integers) |
 | `migrate_tenant_failed.apartment` | When a tenant (or the primary) migration raises | `tenant:`, `error:` (the raised exception), `duration:` (seconds) |
 
+**A raising subscriber to `pool_create`, `evict`, or `cap_unmet` is warned, not raised.** `ActiveSupport::Notifications` re-raises a subscriber's error into the code that fired the event, once every subscriber has run. These three fire after the change they describe has happened (the pool is built and tracked, the pool is gone, the breach is allowed), so a raise could not undo it and would only fail the work that triggered it: the first query in a cold tenant, an admission scan, or a reaper pass. Apartment writes `[Apartment::Instrumentation] <event>.apartment subscriber raised <class>: <message>` to stderr instead; you lose that notification, not the request. Process-control exceptions (`SystemExit`, `Interrupt`) and bare `Exception` subclasses still propagate. The other events are not isolated, apart from `migrate_tenant_failed` (see below): a subscriber's error reaches whatever fired the event, so keep those subscribers non-raising.
+
 ### `transaction_taint.apartment` — what to do when it fires
 
 **This event means the gem repaired something your application broke.** A statement failed

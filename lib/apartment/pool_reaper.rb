@@ -154,7 +154,7 @@ module Apartment
       # its backend unless we close it here. See docs/designs/out-of-band-tenant-ddl.md.
       Apartment.disconnect_removed_pool(pool, tenant)
       deregister_from_ar_handler(tenant)
-      Instrumentation.instrument(:evict, tenant: tenant, reason: reason)
+      Instrumentation.instrument_isolated(:evict, tenant: tenant, reason: reason)
       @on_evict&.call(tenant, pool)
       pool
     end
@@ -217,7 +217,7 @@ module Apartment
         payload = { max_total: @max_total, current: current, unevicted: 1 }
         payload[:skipped] = skipped if skipped
         payload[:in_use_breakdown] = in_use_breakdown if in_use_breakdown
-        Instrumentation.instrument(:cap_unmet, payload)
+        Instrumentation.instrument_isolated(:cap_unmet, payload)
       end
     end
 
@@ -229,10 +229,10 @@ module Apartment
       evicted = perform_lru_eviction(excess, total)
 
       if evicted < excess
-        Instrumentation.instrument(:cap_unmet,
-                                   max_total: @max_total,
-                                   current: total - evicted,
-                                   unevicted: excess - evicted)
+        Instrumentation.instrument_isolated(:cap_unmet,
+                                            max_total: @max_total,
+                                            current: total - evicted,
+                                            unevicted: excess - evicted)
       end
 
       evicted
