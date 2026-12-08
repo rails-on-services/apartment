@@ -75,6 +75,27 @@ module Apartment
         Apartment.config&.default_tenant
       end
 
+      # Whether +name+ is a tenant this process knows: the default tenant, or a
+      # name Apartment.tenant_validator accepts. This is the elevator's check, so
+      # jobs, rake tasks, and console code apply the same rule as requests. It
+      # answers from config.tenants_provider (the built-in validator's semantics
+      # are in docs/upgrading-to-v4.md), so true means "in the tenant list", not
+      # "the schema or database exists". The default tenant is exempt because
+      # tenants_provider need not list it. False for a blank name, and when
+      # Apartment is not configured (there is no list to be in).
+      #
+      #   raise(Apartment::TenantNotFound, name) unless Apartment::Tenant.valid?(name)
+      def valid?(name)
+        name = name.to_s
+        return false if name.empty?
+
+        config = Apartment.config
+        return false unless config
+        return true if name == config.default_tenant.to_s
+
+        Apartment.tenant_validator.call(name)
+      end
+
       # Reset to default tenant.
       def reset
         switch!(default_tenant)

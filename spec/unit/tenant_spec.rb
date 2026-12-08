@@ -421,6 +421,65 @@ RSpec.describe(Apartment::Tenant) do
     end
   end
 
+  describe '.valid?' do
+    def configure_validator(validator)
+      Apartment.configure do |config|
+        config.tenant_strategy = :schema
+        config.tenants_provider = -> { %w[tenant1 tenant2] }
+        config.default_tenant = 'public'
+        config.tenant_validator = validator
+      end
+    end
+
+    it 'is true for a name the tenants_provider lists' do
+      expect(described_class.valid?('tenant1')).to(be(true))
+    end
+
+    it 'is false for a name the tenants_provider does not list' do
+      expect(described_class.valid?('ghost')).to(be(false))
+    end
+
+    # The trap in the bare-validator recipe: tenants_provider lists tenants, not
+    # the default, so the validator alone rejects it. The elevator exempts the
+    # default before it asks; valid? applies the same rule.
+    it 'is true for the default tenant, which the tenants_provider does not list' do
+      expect(Apartment.tenant_validator.call('public')).to(be(false))
+      expect(described_class.valid?('public')).to(be(true))
+    end
+
+    it 'compares names as strings' do
+      expect(described_class.valid?(:public)).to(be(true))
+      expect(described_class.valid?(:tenant1)).to(be(true))
+    end
+
+    it 'asks a custom tenant_validator about every name but the default' do
+      asked = []
+      configure_validator(lambda { |name|
+        asked << name
+        name == 'acme'
+      })
+
+      expect([described_class.valid?('acme'), described_class.valid?('ghost'), described_class.valid?('public')])
+        .to(eq([true, false, true]))
+      expect(asked).to(eq(%w[acme ghost]))
+    end
+
+    it 'accepts every name when tenant_validator is false' do
+      configure_validator(false)
+      expect(described_class.valid?('anything')).to(be(true))
+    end
+
+    it 'is false for a blank name, even when tenant_validator is false' do
+      configure_validator(false)
+      expect([described_class.valid?(nil), described_class.valid?('')]).to(eq([false, false]))
+    end
+
+    it 'is false when Apartment is not configured' do
+      Apartment.clear_config
+      expect(described_class.valid?('tenant1')).to(be(false))
+    end
+  end
+
   describe '.reset' do
     it 'sets tenant to default_tenant' do
       Apartment::Current.tenant = 'tenant1'
