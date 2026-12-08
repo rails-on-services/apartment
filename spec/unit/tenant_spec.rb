@@ -116,6 +116,266 @@ RSpec.describe(Apartment::Tenant) do
     end
   end
 
+  # README documents AbstractAdapter.set_callback(:switch, ...); v3 ran them in
+  # the adapter's switch!, v4 runs them wherever the tenant changes.
+  describe ':switch callbacks' do
+    let(:log) { [] }
+    let(:callback_adapter_class) { stub_const('SwitchCallbackAdapter', Class.new(Apartment::Adapters::AbstractAdapter)) }
+
+    # Callbacks are instance_exec'd on the adapter, so they reach the log through a local.
+    before do
+      entries = log
+      Apartment.adapter = callback_adapter_class.new({})
+      callback_adapter_class.set_callback(:switch, :before) { entries << [:before, Apartment::Current.tenant] }
+      callback_adapter_class.set_callback(:switch, :after) { entries << [:after, Apartment::Current.tenant] }
+      Apartment::Current.tenant = 'base'
+    end
+
+    # The stubbed class outlives the example among AbstractAdapter.descendants.
+    after { callback_adapter_class.reset_callbacks(:switch) }
+
+    it 'run on entering the block and on leaving it, before and after the tenant changes' do
+      described_class.switch('tenant1') { log << [:inside, Apartment::Current.tenant] }
+
+      expect(log).to(eq([[:before, 'base'], [:after, 'tenant1'], [:inside, 'tenant1'],
+                         [:before, 'tenant1'], [:after, 'base']]))
+    end
+
+    it 'run on switch! and reset' do
+      described_class.switch!('tenant1')
+      described_class.reset
+
+      expect(log).to(eq([[:before, 'base'], [:after, 'tenant1'], [:before, 'tenant1'], [:after, 'public']]))
+    end
+
+    it 'run on entering and leaving with_default_tenant' do
+      described_class.with_default_tenant { nil }
+
+      expect(log).to(eq([[:before, 'base'], [:after, 'public'], [:before, 'public'], [:after, 'base']]))
+    end
+
+    it 'do not run for with_default_tenant in the default tenant, which changes nothing' do
+      described_class.switch!('public')
+      log.clear
+      described_class.with_default_tenant { nil }
+
+      expect(log).to(be_empty)
+    end
+
+    it 'restores the tenant when a callback raises on the way out' do
+      raising = false
+      callback_adapter_class.set_callback(:switch, :before) { raise('callback failed') if raising }
+
+      expect { described_class.switch('tenant1') { raising = true } }.to(raise_error(RuntimeError, 'callback failed'))
+      expect(Apartment::Current.tenant).to(eq('base'))
+      expect(Apartment::Current.previous_tenant).to(be_nil)
+    end
+
+    it 'skip the exit callbacks when a :before callback raises on the way in, since the tenant never changed' do
+      inside = false
+      callback_adapter_class.set_callback(:switch, :before) do
+        raise('callback failed') if Apartment::Current.tenant == 'base'
+      end
+
+      expect { described_class.switch('tenant1') { inside = true } }.to(raise_error(RuntimeError, 'callback failed'))
+      expect(log).to(eq([[:before, 'base']]))
+      expect(inside).to(be(false))
+      expect(Apartment::Current.tenant).to(eq('base'))
+    end
+
+    it 'run the exit callbacks when an :after callback raises once the tenant has changed' do
+      callback_adapter_class.set_callback(:switch, :after) do
+        raise('callback failed') if Apartment::Current.tenant == 'tenant1'
+      end
+
+      expect { described_class.switch('tenant1') { nil } }.to(raise_error(RuntimeError, 'callback failed'))
+      # :after callbacks run last-registered first, so the raising one stops the entry before the logging one
+      expect(log).to(eq([[:before, 'base'], [:before, 'tenant1'], [:after, 'base']]))
+      expect(Apartment::Current.tenant).to(eq('base'))
+    end
+
+    # A halted callback chain skips the assignment without raising; the caller's block must not run under the old tenant
+    describe 'when a callback halts the switch' do
+      shared_examples 'a halted switch' do
+        it 'raise TenantSwitchHalted from switch without running the block, and skip the exit callbacks' do
+          inside = false
+
+          expect { described_class.switch('tenant1') { inside = true } }
+            .to(raise_error(Apartment::TenantSwitchHalted, /tenant 'tenant1'/))
+          expect(inside).to(be(false))
+          expect(log).not_to(include([:before, 'tenant1']))
+          expect(Apartment::Current.tenant).to(eq('base'))
+        end
+
+        it 'raise TenantSwitchHalted from switch! and leave the tenant unchanged' do
+          expect { described_class.switch!('tenant1') }.to(raise_error(Apartment::TenantSwitchHalted))
+          expect(Apartment::Current.tenant).to(eq('base'))
+        end
+
+        it 'raise TenantSwitchHalted from reset' do
+          expect { described_class.reset }.to(raise_error(Apartment::TenantSwitchHalted, /tenant 'public'/))
+          expect(Apartment::Current.tenant).to(eq('base'))
+        end
+
+        it 'raise TenantSwitchHalted from with_default_tenant without running the block' do
+          inside = false
+
+          expect { described_class.with_default_tenant { inside = true } }
+            .to(raise_error(Apartment::TenantSwitchHalted))
+          expect(inside).to(be(false))
+          expect(Apartment::Current.tenant).to(eq('base'))
+        end
+      end
+
+      context 'with a :before callback that throws :abort' do
+        before { callback_adapter_class.set_callback(:switch, :before) { throw(:abort) } }
+
+        it_behaves_like 'a halted switch'
+      end
+
+      context 'with an :around callback that does not yield' do
+        before { callback_adapter_class.set_callback(:switch, :around) { |_adapter, _block| nil } }
+
+        it_behaves_like 'a halted switch'
+      end
+
+      it 'still restore the previous tenant when a callback halts the way out' do
+        halting = false
+        callback_adapter_class.set_callback(:switch, :before) { throw(:abort) if halting }
+
+        described_class.switch('tenant1') { halting = true }
+
+        expect(Apartment::Current.tenant).to(eq('base'))
+      end
+    end
+
+    # An :after callback that switches or resets Apartment::Current leaves another tenant current; the caller's block
+    # must not run under it.
+    describe 'when an :after callback leaves another tenant current' do
+      before do
+        callback_adapter_class.set_callback(:switch, :after) do
+          Apartment::Current.tenant = 'other' if Apartment::Current.tenant.to_s == 'tenant1'
+        end
+      end
+
+      it 'raise TenantSwitchHalted from switch without running the block, then leave and restore the tenant' do
+        inside = false
+
+        error = nil
+        begin
+          described_class.switch('tenant1') { inside = true }
+        rescue Apartment::TenantSwitchHalted => e
+          error = e
+        end
+
+        expect(error).to(be_changed)
+        expect(error.current).to(eq('other'))
+        expect(error.message).to(include("left tenant 'other' current instead of tenant 'tenant1'"))
+        expect(inside).to(be(false))
+        expect(log.last(2)).to(eq([[:before, 'other'], [:after, 'base']]))
+        expect(Apartment::Current.tenant).to(eq('base'))
+        expect(Apartment::Current.previous_tenant).to(be_nil)
+      end
+
+      it 'raise TenantSwitchHalted from switch! after running the leave callbacks and restoring the tenant' do
+        Apartment::Current.previous_tenant = 'earlier'
+
+        expect { described_class.switch!('tenant1') }.to(raise_error(Apartment::TenantSwitchHalted, /tenant 'other'/))
+        # :after callbacks run last-registered first, so the logging one sees the tenant the other one left
+        expect(log).to(eq([[:before, 'base'], [:after, 'other'], [:before, 'other'], [:after, 'base']]))
+        expect(Apartment::Current.tenant).to(eq('base'))
+        expect(Apartment::Current.previous_tenant).to(eq('earlier'))
+      end
+
+      it 'raise TenantSwitchHalted from with_default_tenant without running the block' do
+        callback_adapter_class.set_callback(:switch, :after) do
+          Apartment::Current.reset if Apartment::Current.tenant == 'public'
+        end
+        inside = false
+
+        expect { described_class.with_default_tenant { inside = true } }
+          .to(raise_error(Apartment::TenantSwitchHalted, /left no tenant current instead of tenant 'public'/))
+        expect(inside).to(be(false))
+        expect(Apartment::Current.tenant).to(eq('base'))
+      end
+
+      it 'compare names as strings, so a Symbol tenant is entered' do
+        callback_adapter_class.reset_callbacks(:switch)
+        entries = log
+        callback_adapter_class.set_callback(:switch, :after) { entries << Apartment::Current.tenant }
+
+        expect(described_class.switch(:tenant2) { Apartment::Current.tenant }).to(eq(:tenant2))
+      end
+    end
+
+    # The Rails executor resets Apartment::Current at the end of each request and job.
+    describe 'on a reset of Apartment::Current' do
+      it 'run, leaving the tenant' do
+        Apartment::Current.reset
+
+        expect(log).to(eq([[:before, 'base'], [:after, nil]]))
+        expect(Apartment::Current.tenant).to(be_nil)
+      end
+
+      it 'do not run when no tenant is set' do
+        Apartment::Current.tenant = nil
+        Apartment::Current.reset
+
+        expect(log).to(be_empty)
+      end
+
+      it 'finish when a callback resets Apartment::Current itself, and run again on the next reset' do
+        resets = 0
+        callback_adapter_class.set_callback(:switch, :before) do
+          next unless Apartment::Current.tenant == 'base'
+
+          resets += 1
+          Apartment::Current.reset
+        end
+
+        expect { Apartment::Current.reset }.not_to(raise_error)
+        expect(resets).to(eq(1))
+        expect(Apartment::Current.attributes.compact).to(be_empty)
+        expect(ActiveSupport::IsolatedExecutionState[Apartment::Tenant::LEAVING_ON_RESET]).to(be_nil)
+
+        Apartment::Current.tenant = 'base'
+        Apartment::Current.reset
+
+        expect(resets).to(eq(2))
+      end
+
+      it 'report a raising callback and still clear every attribute' do
+        callback_adapter_class.set_callback(:switch, :before) { raise('callback failed') }
+        allow(ActiveSupport.error_reporter).to(receive(:report))
+        Apartment::Current.tenant_override = true
+
+        expect { Apartment::Current.reset }.not_to(raise_error)
+        expect(ActiveSupport.error_reporter).to(have_received(:report)
+          .with(an_instance_of(RuntimeError), handled: true, source: 'apartment'))
+        expect(Apartment::Current.attributes.compact).to(be_empty)
+      end
+    end
+
+    it 'run callbacks set on AbstractAdapter itself' do
+      entries = log
+      # README's registration, on the base class itself; reset in the ensure below.
+      base = Apartment::Adapters::AbstractAdapter
+      base.set_callback(:switch, :after) { entries << :base_callback }
+      described_class.switch!('tenant1')
+
+      expect(log).to(include(:base_callback))
+    ensure
+      Apartment::Adapters::AbstractAdapter.reset_callbacks(:switch)
+    end
+
+    it 'never resolve the adapter when no :switch callback is set' do
+      callback_adapter_class.reset_callbacks(:switch)
+      expect(Apartment).not_to(receive(:adapter))
+
+      described_class.switch('tenant1') { nil }
+    end
+  end
+
   describe '.reload_schema_cache!' do
     let(:acme_cache)    { double('schema_cache', clear!: nil) }
     let(:widgets_cache) { double('schema_cache', clear!: nil) }
