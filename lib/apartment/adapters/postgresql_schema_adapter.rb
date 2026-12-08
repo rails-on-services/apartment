@@ -46,10 +46,11 @@ module Apartment
       # to_regnamespace check.
       #
       # ApartmentError is included because ConnectionHandling wraps errors raised
-      # during pool resolution (e.g. the dev-mode pending-migration check, which
-      # queries schema_migrations in the gone schema) as ApartmentError with the
-      # StatementInvalid as #cause; #container_error? then unwraps and classifies
-      # it the same as the query-time case, and re-raises any other ApartmentError.
+      # during pool resolution as ApartmentError with the original as #cause;
+      # #container_error? then unwraps and classifies a wrapped StatementInvalid
+      # the same as the query-time case, and re-raises any other ApartmentError.
+      # The dev-mode pending-migration check is not such a case: it confirms the
+      # schema exists before raising, so a gone schema reaches the first query.
       def failsafe_error_classes
         [ActiveRecord::StatementInvalid, Apartment::ApartmentError]
       end
@@ -85,6 +86,23 @@ module Apartment
         connection.select_value('SELECT current_user')
       end
 
+      # Authoritative existence check, run on the DEFAULT connection: the
+      # elevator's switch ensure-block has already restored Current.tenant before
+      # the fail-safe rescue runs, so ActiveRecord::Base.connection targets the
+      # default pool rather than the gone tenant. to_regnamespace returns NULL for
+      # a missing schema. If the probe itself errors (e.g. the database is down),
+      # we cannot prove the schema is gone — report it as existing so the original
+      # error re-raises instead of masking infrastructure failure as a 404.
+      # The pending-migration check passes the new pool's own connection instead
+      # (see ConnectionHandling#check_pending_migrations?); to_regnamespace
+      # answers the same on any connection to the database.
+      def tenant_container_exists?(tenant, connection: nil)
+        conn = connection || ActiveRecord::Base.connection
+        conn.select_value("SELECT to_regnamespace(#{conn.quote(tenant)}) IS NOT NULL")
+      rescue StandardError
+        true
+      end
+
       protected
 
       def create_tenant(tenant)
@@ -104,20 +122,6 @@ module Apartment
       # correctly re-raises rather than 404ing.
       def container_error?(error)
         error.is_a?(ActiveRecord::StatementInvalid)
-      end
-
-      # Authoritative existence check, run on the DEFAULT connection: the
-      # elevator's switch ensure-block has already restored Current.tenant before
-      # the fail-safe rescue runs, so ActiveRecord::Base.connection targets the
-      # default pool rather than the gone tenant. to_regnamespace returns NULL for
-      # a missing schema. If the probe itself errors (e.g. the database is down),
-      # we cannot prove the schema is gone — report it as existing so the original
-      # error re-raises instead of masking infrastructure failure as a 404.
-      def tenant_container_exists?(tenant)
-        conn = ActiveRecord::Base.connection
-        conn.select_value("SELECT to_regnamespace(#{conn.quote(tenant)}) IS NOT NULL")
-      rescue StandardError
-        true
       end
 
       # FOR ROLE is explicit rather than implied by the executing role. Omitting it

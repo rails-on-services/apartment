@@ -263,7 +263,7 @@ end
 
 ## PendingMigrationError
 
-Development-only runtime check. When a tenant's connection pool is created and the tenant has pending migrations, raise `Apartment::PendingMigrationError`. Gated behind `Rails.env.local?` (covers development and test). In production, migrations should have already run in the deploy pipeline.
+Development-only runtime check. When a tenant's connection pool is created and the tenant has pending migrations, raise `Apartment::PendingMigrationError`. Gated behind `Rails.env.local?` (covers development and test). In production, migrations should have already run in the deploy pipeline. A tenant whose container does not exist is not reported as pending, although Rails' `needs_migration?` reads its missing `schema_migrations` as "nothing has run": the check confirms the container with the adapter's `tenant_container_exists?` before raising, so the first query fails with the engine's error as it does in production, and the elevator's fail-safe can answer 404 (#524).
 
 Deferred to Phase 5 (runtime concern, not a Migrator concern). Requires adding `Apartment::PendingMigrationError` to `errors.rb` in that phase.
 

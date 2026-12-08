@@ -127,7 +127,7 @@ module Apartment
             # half-operation, and leaving one publicly reachable is the exact footgun
             # this seam exists to close. This is the one place it is correct.
             begin
-              raise(Apartment::PendingMigrationError, tenant) if check_pending_migrations?(pool)
+              raise(Apartment::PendingMigrationError, tenant) if check_pending_migrations?(pool, tenant)
 
               load_tenant_schema_cache(tenant, pool) if cfg.schema_cache_per_tenant
             rescue StandardError
@@ -182,12 +182,25 @@ module Apartment
               'with connects_to on your application record, or unset ddl_role.')
       end
 
-      def check_pending_migrations?(pool)
+      # needs_migration? reads a missing schema_migrations table as "nothing has
+      # run", and a container that does not exist has none. Without the existence
+      # probe, a tenant dropped by another process raised PendingMigrationError in
+      # development and test, which the elevator's fail-safe cannot classify (no
+      # cause), so it answered 500 where production answers 404. Skipping the raise
+      # lets the first query fail as it does in production. Only PostgreSQL schemas
+      # reach the probe with a gone container: database-per-tenant fails to connect
+      # first. Probed over the new pool's own connection: ActiveRecord::Base.connection
+      # would re-enter the pool being built and raise ThreadError on PoolManager's
+      # lock, which the probe's own rescue reports as "exists", silently restoring
+      # the old error. Probed only on the rare positive answer, so a migrated
+      # tenant pays nothing extra.
+      def check_pending_migrations?(pool, tenant)
         return false unless Apartment.config.check_pending_migrations
         return false unless defined?(Rails) && Rails.env.local?
         return false if Apartment::Current.migrating
+        return false unless pool.migration_context.needs_migration?
 
-        pool.migration_context.needs_migration?
+        pool.with_connection { |conn| Apartment.adapter.tenant_container_exists?(tenant, connection: conn) }
       end
 
       def load_tenant_schema_cache(tenant, pool)

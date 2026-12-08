@@ -211,8 +211,7 @@ RSpec.describe('v4 PostgreSQL schema integration', :integration,
     end
 
     # Wrap a cause in Apartment::ApartmentError, mirroring how ConnectionHandling
-    # re-raises pool-resolution failures (the dropped-schema error can surface
-    # there, wrapped, in dev when check_pending_migrations queries the gone schema).
+    # re-raises pool-resolution failures with the original as #cause.
     def wrapped_in_apartment_error(cause)
       begin
         raise(cause)
