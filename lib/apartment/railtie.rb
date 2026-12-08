@@ -186,6 +186,23 @@ module Apartment
       !opts[:trusted]
     end
 
+    # Whether the app runs ActiveSupport's execution state per thread, which
+    # v4 warns about at boot. Rails applies
+    # config.active_support.isolation_level in an after_initialize hook of its
+    # own, which the active_support.isolation_level initializer registers after
+    # this Railtie's (registered when the gem loads), so
+    # IsolatedExecutionState.isolation_level still reads :thread here in an app
+    # that set :fiber. The app's setting decides; the current level is the
+    # fallback for an app that sets none, since Rails' hook then leaves the
+    # level alone: :thread unless the app assigned IsolatedExecutionState
+    # itself. Class method for testability.
+    def self.thread_isolation_warning?(app)
+      return false unless defined?(ActiveSupport::IsolatedExecutionState)
+
+      level = app.config.active_support.isolation_level || ActiveSupport::IsolatedExecutionState.isolation_level
+      level == :thread
+    end
+
     # In test environments the reaper is more liability than asset: suites
     # are short, tenant counts low, memory pressure absent, and an eviction
     # mid-example orphans transactional-fixture state. Stop the reaper that
@@ -197,22 +214,6 @@ module Apartment
     # Opt out with `config.reap_in_test = true`: a deployment whose processes
     # can run under Rails.env.test? semantics (and must keep reaping) then needs
     # no boot guard around RAILS_ENV to avoid silently leaking connections.
-    # Whether the app runs ActiveSupport's execution state per thread, which
-    # v4 warns about at boot. Rails applies
-    # config.active_support.isolation_level in an after_initialize hook of its
-    # own, which the active_support.isolation_level initializer registers after
-    # this Railtie's (registered when the gem loads), so
-    # IsolatedExecutionState.isolation_level still reads :thread here in an app
-    # that set :fiber. The app's setting decides; the current level is the
-    # fallback for an app that sets none (Rails then keeps :thread). Class
-    # method for testability.
-    def self.thread_isolation_warning?(app)
-      return false unless defined?(ActiveSupport::IsolatedExecutionState)
-
-      level = app.config.active_support.isolation_level || ActiveSupport::IsolatedExecutionState.isolation_level
-      level == :thread
-    end
-
     def self.deactivate_pool_reaper_in_test_env!
       return unless Rails.env.test?
       return if Apartment.config&.reap_in_test

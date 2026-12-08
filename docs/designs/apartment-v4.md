@@ -662,14 +662,16 @@ end
 ```ruby
 class Apartment::Railtie < Rails::Railtie
   # NOTE on hook choice: this runs as `config.after_initialize`, NOT as a
-  # named `initializer`. The predicate below reads the live
-  # `ActiveSupport::IsolatedExecutionState.isolation_level`, which is only
-  # set after AS's `active_support.isolation_level` initializer copies
-  # `app.config.active_support.isolation_level` into it. Reading it from a
-  # peer `initializer` block would race that ordering and false-warn for
-  # apps that opted into :fiber via config. `after_initialize` runs after
-  # all initializers, so the read is unambiguous.
-  config.after_initialize do
+  # named `initializer`, but `after_initialize` alone does not order the read
+  # after Rails'. AS's `active_support.isolation_level` initializer applies
+  # `app.config.active_support.isolation_level` in an `after_initialize` hook
+  # of its own, registered during boot, while this Railtie's hook is
+  # registered when the gem loads, so it runs first and the live
+  # `ActiveSupport::IsolatedExecutionState.isolation_level` still reads
+  # :thread in an app that set :fiber. The predicate therefore reads the
+  # app's config first and falls back to the live level only when the app
+  # sets none (Rails' hook then leaves the level alone).
+  config.after_initialize do |app|
     next unless Apartment.config
 
     Apartment.validate_config!  # Fail fast: tenant_strategy required, tenants_provider must be callable
@@ -689,7 +691,9 @@ class Apartment::Railtie < Rails::Railtie
     # share_with mismatch by prepending Live#process with
     # Apartment::Patches::LiveTenantPropagation. Backports rails/rails#56902.
     # See docs/designs/rails-boundary-tenancy.md.
-    if ActiveSupport::IsolatedExecutionState.isolation_level == :thread
+    level = app.config.active_support.isolation_level ||
+            ActiveSupport::IsolatedExecutionState.isolation_level
+    if level == :thread
       Rails.logger.warn "[Apartment] ActiveSupport::IsolatedExecutionState.isolation_level " \
         "is :thread. v4 recommends :fiber for fiber-aware concurrency. Set " \
         "`config.active_support.isolation_level = :fiber` in your application config."
