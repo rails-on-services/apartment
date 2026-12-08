@@ -326,7 +326,7 @@ Apartment::Adapters::AbstractAdapter.set_callback :switch, :before do |adapter|
 end
 ```
 
-`:switch` callbacks run wherever the tenant changes: on entering and on leaving a `switch` block, on `switch!` and `reset`, on entering and leaving `with_default_tenant`, and when `Apartment::Current` is reset with a tenant set (the Rails executor does that at the end of every request and job). A `:before` callback sees the tenant being left, an `:after` callback the tenant entered, so an `:after` callback is the place to load per-tenant context such as the current account or time zone, and to clear it when there is no tenant: context kept outside `Apartment::Current` (`Time.zone`, a thread local) would otherwise outlive its tenant. Read the tenant from `Apartment::Current.tenant`, which is `nil` after a reset: `Apartment::Tenant.current` falls back to the default tenant, so it cannot tell leaving every tenant from entering the default one.
+`:switch` callbacks run wherever the tenant changes: on entering and on leaving a `switch` block (for a request the elevator switched, on entering before the app is called and on leaving when the server closes the response body), on `switch!` and `reset`, on entering and leaving `with_default_tenant`, and when `Apartment::Current` is reset with a tenant set (the Rails executor does that at the end of every request and job). A `:before` callback sees the tenant being left, an `:after` callback the tenant entered, so an `:after` callback is the place to load per-tenant context such as the current account or time zone, and to clear it when there is no tenant: context kept outside `Apartment::Current` (`Time.zone`, a thread local) would otherwise outlive its tenant. Read the tenant from `Apartment::Current.tenant`, which is `nil` after a reset: `Apartment::Tenant.current` falls back to the default tenant, so it cannot tell leaving every tenant from entering the default one.
 
 ```ruby
 Apartment::Adapters::AbstractAdapter.set_callback :switch, :after do |_adapter|
@@ -339,6 +339,8 @@ end
 ```
 
 A callback that halts the chain (a `:before` callback that throws `:abort`, an `:around` callback that does not yield) stops the switch: `switch`, `switch!`, `reset` and `with_default_tenant` raise `Apartment::TenantSwitchHalted` without running their block, rather than run it under the previous tenant. So does an `:after` callback that leaves another tenant current (one that calls `switch!` or resets `Apartment::Current`): the previous tenant is put back, running the leave callbacks, and the error's `current` names the tenant the callback left. Names compare as strings, so a Symbol tenant is entered as usual. On the way out of a block the previous tenant is restored regardless. If a `:before` callback raises on entering a block, the tenant does not change and the block's exit callbacks do not run; a callback that raises during a reset is reported through `ActiveSupport.error_reporter` and the reset still completes. A switch issues no SQL, so neither do the callbacks unless they query. When no `:switch` callback is set, a switch does not touch the adapter at all.
+
+Customize switching with `:switch` callbacks rather than by wrapping `Apartment::Tenant.switch`: the elevator does not call `switch`, so a wrapper prepended onto it does not run for requests.
 
 Three limits come with running callbacks on every change of tenant:
 

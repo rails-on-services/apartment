@@ -84,6 +84,8 @@ Apartment::Tenant.switch(tenant) { ... }
 
 `tenant_validator` answers from `tenants_provider`, not from the database, and the default tenant is not in it, so the guard exempts it as the elevator does. With `config.tenant_validator = false` (see [Elevator Tenant Validation](#elevator-tenant-validation)) it accepts every name, so the guard checks nothing: the elevator that made it redundant for requests does not see jobs or rake tasks. Those callers then need their own check, such as the one the elevator performs, or `Apartment.config.tenants_provider.call.include?(tenant)` where listing the tenants is cheap enough. The same laziness affects code that switches into a tenant and then creates it: it works while nothing queries before `Tenant.create`, but a query there builds the tenant's pool against a schema that doesn't exist yet, and in development `check_pending_migrations` rejects that pool. Create the tenant first, or switch only around work that runs after the create.
 
+**Apps that wrap `Apartment::Tenant.switch`** (a module prepended onto `Apartment::Tenant.singleton_class`, to load per-tenant context or check the tenant exists) should move that code into a `:switch` callback: the v4 elevator enters a request's tenant without calling `switch`, so the wrapper no longer runs for requests. Callbacks run on every change of tenant, the elevator's included; see [Callbacks](../README.md#callbacks).
+
 ### New v4 predicates and guard (optional)
 
 Two new predicates and a config flag landed in 4.0.0.alpha3 to support strict tenant discipline. All are opt-in; defaults preserve existing behavior.

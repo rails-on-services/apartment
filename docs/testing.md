@@ -108,7 +108,7 @@ it 'surfaces a failed export' do
 end
 ```
 
-`reset` returns to the default tenant; `switch!` enters another. Neither completes the executor or removes the log tag; the next request through the stack does both. `ActionDispatch::Executor` completes the run left open before starting its own, which clears every `CurrentAttributes` (`Apartment::Current` included), and `Rails::Rack::Logger` clears the logger's tags as that request finishes. rspec-rails clears `Apartment::Current` before the next example, but not the log tag, which stays on later examples' log lines until another request finishes.
+`reset` returns to the default tenant; `switch!` enters another. Neither completes the executor or removes the log tag; the next request through the stack does both. `ActionDispatch::Executor` completes the run left open before starting its own, which clears every `CurrentAttributes` (`Apartment::Current` included), and `Rails::Rack::Logger` clears the logger's tags as that request finishes. rspec-rails clears `Apartment::Current` before the next example, but not the log tag, which stays on later examples' log lines until another request finishes. With `:switch` callbacks set, the leave callbacks the body's close would have run come later instead: `reset` runs them, as any switch does, and so does a reset of `Apartment::Current` while the tenant is still entered.
 
 ## Cross-pool transaction visibility
 

@@ -89,6 +89,36 @@ RSpec.describe('Apartment::Tenant.switch tagged logging') do
       expect(line_for('after raise')).not_to(include('tenant='))
     end
 
+    # :switch callbacks run outside the tag: entering before it is pushed,
+    # leaving after it is popped.
+    context 'with :switch callbacks' do
+      let(:callback_adapter_class) { stub_const('TagCallbackAdapter', Class.new(Apartment::Adapters::AbstractAdapter)) }
+
+      before { Apartment.adapter = callback_adapter_class.new({}) }
+      after { callback_adapter_class.reset_callbacks(:switch) }
+
+      it 'removes the tag when a leave callback raises on release' do
+        raising = false
+        callback_adapter_class.set_callback(:switch, :before) { raise('callback failed') if raising }
+        _result, release = Apartment::Tenant.switch_and_hold('acme') {}
+        raising = true
+
+        expect { release.call }.to(raise_error(RuntimeError, 'callback failed'))
+        Rails.logger.info('after release')
+
+        expect(line_for('after release')).not_to(include('tenant='))
+      end
+
+      it 'pushes no tag when a callback halts the entry' do
+        callback_adapter_class.set_callback(:switch, :before) { throw(:abort) }
+
+        expect { Apartment::Tenant.switch_and_hold('acme') {} }.to(raise_error(Apartment::TenantSwitchHalted))
+        Rails.logger.info('after halt')
+
+        expect(line_for('after halt')).not_to(include('tenant='))
+      end
+    end
+
     # The block form of #tagged, sent through a BroadcastLogger, runs its block
     # once per tagged logger.
     it 'runs the block once when Rails.logger broadcasts to two tagged loggers' do

@@ -108,9 +108,9 @@ Standard interface. Access to host, headers, session, cookies. Database-independ
 1. Rack request enters application
 2. Elevator middleware intercepts (positioned early)
 3. Calls `parse_tenant_name(request)` - strategy determines tenant
-4. Calls `Apartment::Tenant.switch_and_hold(tenant) { @app.call(env) }`, which enters the tenant and leaves it entered when the app returns
+4. Calls `Apartment::Tenant.switch_and_hold(tenant) { @app.call(env) }`, which enters the tenant (running the `:switch` callbacks) and leaves it entered when the app returns
 5. Application processes in tenant context
-6. Wraps the response body in a `Rack::BodyProxy`; the server iterates the body (still in the tenant) and closes it on the same thread or fiber, and the close restores the previous tenant and removes the `tenant=` log tag
+6. Wraps the response body in a `Rack::BodyProxy`; the server iterates the body (still in the tenant) and closes it on the same thread or fiber, and the close removes the `tenant=` log tag and restores the previous tenant, running the `:switch` callbacks
 
 **Critical**: if the application raises in step 5, the tenant is restored before the error propagates. Why? Prevent tenant leakage.
 
@@ -203,7 +203,7 @@ Different applications have different caching strategies (Redis, Memcached, Rail
 
 **Solution**: Use `Rack::MockRequest` to simulate requests with different hosts.
 
-**Pattern**: Mock `Apartment::Tenant.switch` to verify correct tenant extracted.
+**Pattern**: Have the downstream app record `Apartment::Current.tenant`, assert on it, then close the response body to release the tenant. The elevator enters through `Apartment::Tenant.switch_and_hold`, not `switch`, so a mock of `switch` never sees a request.
 
 **See**: `spec/unit/elevators/` for examples
 
