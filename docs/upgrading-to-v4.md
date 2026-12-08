@@ -209,20 +209,20 @@ Three caveats apply at `:fiber`:
 
 ### Pinned Model Connections
 
-In v3, pinned (excluded) models always received their own connection pool via `establish_connection`. This meant they never participated in the same database transaction as tenant-scoped models.
+What v3 did with excluded models depended on `use_schemas`. With `use_schemas = true`, v3's default, the PostgreSQL and MySQL schema adapters qualified each excluded model's table name with the default schema or database and kept the model on the shared connection, so its writes were already inside the tenant's transaction. With `use_schemas = false`, and on SQLite, v3 gave each excluded model its own pool via `establish_connection`.
 
-v4 fixes this for strategies where the database engine supports cross-schema/database queries on a single connection:
+v4 keeps pinned models on the tenant's connection wherever the engine can reach the pinned table from it:
 
-| Strategy | Pinned model connection in v4 |
-|---|---|
-| PostgreSQL schema | Shares tenant connection (qualified table name) |
-| MySQL / Trilogy | Shares tenant connection (qualified table name) |
-| PostgreSQL database-per-tenant | Separate pool (unchanged from v3) |
-| SQLite | Separate pool (unchanged from v3) |
+| Strategy | Pinned model connection in v4 | Compared with v3 |
+|---|---|---|
+| PostgreSQL schema | Shares tenant connection (qualified table name) | Unchanged |
+| MySQL / Trilogy | Shares tenant connection (qualified table name) | Unchanged from `use_schemas = true`; changed from `use_schemas = false`, which gave pinned models their own pool |
+| PostgreSQL database-per-tenant | Separate pool | Unchanged |
+| SQLite | Separate pool | Unchanged |
 
-For PG schema and MySQL/Trilogy, pinned models now use the tenant's connection pool with a fully qualified table name (e.g. `public.delayed_jobs`). This means pinned model writes participate in the same transaction as tenant DML.
+On the shared strategies, a pinned model uses the tenant's connection pool with a fully qualified table name (e.g. `public.delayed_jobs`), so its writes participate in the same transaction as tenant DML.
 
-**Action required if you relied on the old behavior:**
+**Action required only if you ran MySQL or Trilogy with `use_schemas = false` on v3**, the one case where a pinned model moves from its own pool to the tenant's connection:
 
 If your code assumes that pinned model writes survive a tenant transaction rollback (e.g., enqueuing a job and deliberately rolling back tenant data), set `force_separate_pinned_pool: true` in your Apartment config:
 
@@ -235,7 +235,7 @@ end
 
 `after_commit` callbacks still fire as before. The difference is that pinned model writes are now inside the tenant transaction, so an `ActiveRecord::Rollback` that aborts the transaction will also roll back pinned model writes. Apps using `after_commit` for job enqueueing are unaffected.
 
-For PG database-per-tenant and SQLite, pinned model behavior is unchanged from v3. For MySQL multi-server setups where tenant databases are on different hosts, set `force_separate_pinned_pool: true`.
+For MySQL multi-server setups where tenant databases are on different hosts, set `force_separate_pinned_pool: true`.
 
 On the separate-pool path a pinned model gets a pool for each role its connection has: the `:writing` one, plus one for every other role the app connects with, such as the `:reading` role of `connects_to database: { writing: :primary, reading: :replica }`. Each is built from that role's own configuration with the default tenant's search path, so a pinned model read inside `connected_to(role: :reading)` goes to the replica's default tenant.
 

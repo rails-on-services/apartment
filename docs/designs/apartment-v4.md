@@ -806,15 +806,9 @@ The upgrade guide (step 6) notes removing the `apartment-sidekiq` gem. Additiona
 
 ## Notification Events
 
-Following ActiveSupport::Notifications `"verb.namespace"` convention:
+Events follow the ActiveSupport::Notifications `"verb.namespace"` convention. The catalog of what the gem emits, with payloads, is [docs/observability.md](../observability.md#event-catalog); it is the only list kept current.
 
-| Event | Payload | When |
-|-------|---------|------|
-| `switch.apartment` | `{ tenant:, previous_tenant: }` | Tenant switch (block or bang) |
-| `create.apartment` | `{ tenant: }` | Tenant created |
-| `drop.apartment` | `{ tenant: }` | Tenant dropped |
-| `evict.apartment` | `{ tenant:, reason: }` | Pool evicted (idle/lru) |
-| `pool_stats.apartment` | `{ total_pools:, total_connections:, ... }` | Periodic stats (if subscribed) |
+Two events this design listed were never built. Nothing is emitted per tenant switch (`switch.apartment`): a v4 switch is an assignment to `Apartment::Current`. Code that needs to act on a switch sets a `:switch` callback, which runs on every change of tenant ([Callbacks](../../README.md#callbacks)). There is no periodic `pool_stats.apartment` either: pool counts come from `PoolManager#stats` and the gauges `Apartment::PoolObserver` samples.
 
 ## Testing Strategy
 
