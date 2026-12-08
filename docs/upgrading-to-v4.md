@@ -166,6 +166,15 @@ end
 
 Configure `config.tenant_not_found_handler` for a custom not-found response instead of the default 404. See `docs/designs/elevator-tenant-validation.md` for the full design.
 
+The built-in validator answers from `tenants_provider`, not from the database, so it says whether a name is in your tenant list, not whether its schema or database exists:
+
+- It caches the names in memory for 5 minutes. The first lookup after that calls `tenants_provider` inline to reload them, and other requests use the old list until it finishes.
+- A name it doesn't know triggers a reload, at most once every 5 seconds per process, so a tenant created by another process is usually recognised within seconds. A request that arrives during or just after another reload can still be rejected until the next one.
+- `Tenant.create` and `Tenant.drop` update it at once in the process that ran them.
+- While `tenants_provider` raises, or returns something that isn't Enumerable, it fails open: every name is valid, each failed reload logs an error, and it retries every 5 seconds.
+- The default tenant is valid only if `tenants_provider` lists it. The elevator skips validation for the default tenant, so code that calls `Apartment.tenant_validator` directly has to exempt it too (see [Tenant API](#tenant-api)).
+- With `config.tenant_validator = false`, every name is valid.
+
 If your elevator subclass already rejects unknown tenants in `parse_tenant_name` (e.g., filtering against a shared cache of valid names), the validator is structurally redundant — set `config.tenant_validator = false`. See the design doc's *When to disable validation* section.
 
 If you provision tenants outside `Apartment::Tenant.create` / `.drop` (raw `psql`, `pg_restore`, a separate schema-cloning job), call `Apartment::Lifecycle.notify_created(name)` / `notify_dropped(name)` after the schema is live. The lifecycle calls publish the `create.apartment` / `drop.apartment` notifications the validator subscribes to, so the new tenant is valid on the very next request instead of waiting for rebuild-on-miss. In-process only — multi-process propagation needs a custom validator (see the design doc's *Multi-process deployments* section).
