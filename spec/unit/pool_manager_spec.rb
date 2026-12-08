@@ -139,8 +139,10 @@ RSpec.describe(Apartment::PoolManager) do
       # Fired outside the creation lock (the map's write lock uncapped,
       # @create_mutex capped): a subscriber that resolves another pool would
       # otherwise raise ThreadError on a recursive lock, and a slow one would
-      # stall every other creator in the process.
-      it 'fires outside the creation lock, so a subscriber can create another pool' do
+      # stall every other creator in the process. Resolving a pool there is
+      # still unsupported under a cap (see instrument_pool_create); this only
+      # pins the lock placement.
+      it 'fires outside the creation lock, so a nested create does not hit a recursive lock' do
         mgr = manager
         nested = ActiveSupport::Notifications.subscribe('pool_create.apartment') do |*, payload|
           mgr.fetch_or_create('beta:writing') { 'pool_beta' } if payload[:tenant] == 'acme:writing'

@@ -166,7 +166,7 @@ $apartment_observer = Apartment::PoolObserver.install!(
 `install!` returns the observer. Store it somewhere accessible so you can call
 `stop!` on shutdown (see teardown below).
 
-The `sink` runs **inline on the thread that emitted the event** — for `evict` / `cap_unmet` / `skip_evict` that can be the reaper thread or, during admission, a request thread holding the pool-creation lock. `pool_create` runs on the thread that built the pool, after that lock is released. Keep the sink **non-blocking**: enqueue to your metrics client and return. A sink that does slow synchronous I/O will stall pool reaping/admission. (It never *raises* into the gem — failures are rescued — but it can *block*.)
+The `sink` runs **inline on the thread that emitted the event** — for `evict` / `cap_unmet` / `skip_evict` that can be the reaper thread or, during admission, a request thread holding the pool-creation lock. `pool_create` runs on the thread that built the pool, after that lock is released but before the caller has used the pool: a subscriber that resolves another tenant's pool can, under a pool cap (`max_tenant_pools` or `max_tenant_connections`), trigger an admission that evicts the pool just built, so record the event and do nothing else there. Keep the sink **non-blocking**: enqueue to your metrics client and return. A sink that does slow synchronous I/O will stall pool reaping/admission. (It never *raises* into the gem — failures are rescued — but it can *block*.)
 
 #### Preforking servers (Puma cluster, Unicorn, Sidekiq with preload)
 

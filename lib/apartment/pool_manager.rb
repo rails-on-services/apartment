@@ -199,10 +199,14 @@ module Apartment
     end
 
     # Fired once per cold create, after the pool is tracked and outside the
-    # creation lock (the map's write lock uncapped, @create_mutex capped): a
-    # subscriber can read stats or resolve another pool, and a slow one does not
-    # hold up every other creator. +tenant:+ is the pool key, as on evict. A
-    # raising subscriber is warned, not raised: the pool is already tracked.
+    # creation lock (the map's write lock uncapped, @create_mutex capped), so a
+    # slow subscriber does not hold up every other creator, and one that
+    # resolves another pool gets no ThreadError from a recursive lock. It runs
+    # before the caller has leased the new pool, though: under a cap, an
+    # admission it triggers can evict that pool, and the caller then gets a pool
+    # nothing tracks. Subscribers record the event; they do not resolve pools.
+    # +tenant:+ is the pool key, as on evict. A raising subscriber is warned,
+    # not raised: the pool is already tracked.
     def instrument_pool_create(tenant_key)
       Instrumentation.instrument_isolated(:pool_create, tenant: tenant_key)
     end
