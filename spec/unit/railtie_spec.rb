@@ -150,6 +150,7 @@ if railtie_loaded
 
     describe '.enhance_migrate_tasks!' do
       let(:migrated) { [] }
+      let(:config) { instance_double(Apartment::Config, db_migrate_tenants: true) }
 
       around do |example|
         original_app = Rake.application
@@ -161,7 +162,7 @@ if railtie_loaded
 
       before do
         allow(Rails).to(receive(:env).and_return(ActiveSupport::StringInquirer.new('test')))
-        allow(Apartment).to(receive(:config).and_return(instance_double(Apartment::Config)))
+        allow(Apartment).to(receive(:config).and_return(config))
         Rake::Task.define_task('apartment:migrate') { migrated << :tenants }
       end
 
@@ -255,6 +256,74 @@ if railtie_loaded
       # The stub above returns the YAML, so pin that Rails still has the method the hook reads.
       it 'reads a method Rails still defines' do
         expect(ActiveRecord::Tasks::DatabaseTasks).to(respond_to(:setup_initial_database_yaml))
+      end
+
+      describe 'opting out' do
+        around do |example|
+          original = ENV.fetch('APARTMENT_DB_MIGRATE_TENANTS', nil)
+          example.run
+        ensure
+          ENV['APARTMENT_DB_MIGRATE_TENANTS'] = original
+        end
+
+        before do
+          stub_databases('db_master')
+          define_migrate_tasks('db:migrate')
+        end
+
+        def migrate_with(env:, config_value: true)
+          allow(config).to(receive(:db_migrate_tenants).and_return(config_value))
+          ENV['APARTMENT_DB_MIGRATE_TENANTS'] = env
+          Apartment::Railtie.enhance_migrate_tasks!
+          Rake::Task['db:migrate'].invoke
+        end
+
+        it 'skips the tenants when config.db_migrate_tenants is false, and says where that came from' do
+          expect { migrate_with(env: nil, config_value: false) }
+            .to(output(/db:migrate did not migrate tenants \(config\.db_migrate_tenants = false\).*apartment:migrate/)
+              .to_stdout)
+          expect(migrated).to(eq(['db:migrate']))
+        end
+
+        it 'lets the environment variable turn the tenant pass off over the config' do
+          expect { migrate_with(env: 'false', config_value: true) }
+            .to(output(/\(APARTMENT_DB_MIGRATE_TENANTS=false\)/).to_stdout)
+          expect(migrated).to(eq(['db:migrate']))
+        end
+
+        it 'lets the environment variable turn the tenant pass on over the config' do
+          migrate_with(env: 'true', config_value: false)
+          expect(migrated).to(eq(['db:migrate', :tenants]))
+        end
+
+        { ' FALSE ' => false, '0' => false, 'True' => true, '1' => true }.each do |value, runs|
+          it "reads #{value.inspect} as #{runs}" do
+            expect { migrate_with(env: value, config_value: !runs) }
+              .to(output(runs ? '' : /did not migrate tenants/).to_stdout)
+            expect(migrated).to(eq(runs ? ['db:migrate', :tenants] : ['db:migrate']))
+          end
+        end
+
+        it 'defers to the config when the environment variable is empty' do
+          expect { migrate_with(env: '  ', config_value: false) }
+            .to(output(/config\.db_migrate_tenants/).to_stdout)
+          expect(migrated).to(eq(['db:migrate']))
+        end
+
+        # A typo must not let db:migrate migrate the primary and then fail, or silently do what it did not ask
+        it 'rejects any other value before db:migrate migrates anything' do
+          expect { migrate_with(env: 'no') }
+            .to(raise_error(Apartment::ConfigurationError, /APARTMENT_DB_MIGRATE_TENANTS.*"no"/))
+          expect(migrated).to(be_empty)
+        end
+
+        it 'never stops an explicit apartment:migrate' do
+          ENV['APARTMENT_DB_MIGRATE_TENANTS'] = 'false'
+          Apartment::Railtie.enhance_migrate_tasks!
+          Rake::Task['apartment:migrate'].invoke
+
+          expect(migrated).to(eq([:tenants]))
+        end
       end
     end
 

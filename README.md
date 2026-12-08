@@ -166,6 +166,8 @@ See the [Elevators](#elevators) section for available options.
 
 `check_pending_migrations`: raise `PendingMigrationError` in local environments when a tenant has unapplied migrations (default: true).
 
+`db_migrate_tenants`: run `apartment:migrate` after `db:migrate` (default: true). Set it to false when you migrate tenants as a separate step; see [Migrations](#migrations) for the environment variable that overrides it for one run.
+
 ### Advanced
 
 `schema_cache_per_tenant`: load per-tenant schema cache files when establishing tenant pools (default: false).
@@ -351,12 +353,21 @@ Three limits come with running callbacks on every change of tenant:
 Rake tasks:
 
 - `apartment:create`: create all tenants from `tenants_provider`
-- `apartment:drop`: drop all tenants
+- `apartment:drop[tenant]`: drop one tenant
 - `apartment:migrate`: run pending migrations on all tenants
 - `apartment:seed`: seed all tenants
 - `apartment:rollback`: rollback last migration on all tenants
 
 The Railtie hooks `db:migrate`, and the primary database's `db:migrate:NAME` in a multi-database app, so that tenant migrations run after the primary database migrates. The primary is the database named `primary`, or else the first one configured.
+
+To migrate tenants as a separate step instead, turn the hook off with `config.db_migrate_tenants = false`, or for one run with `APARTMENT_DB_MIGRATE_TENANTS`, which overrides the config in either direction:
+
+```bash
+APARTMENT_DB_MIGRATE_TENANTS=false bin/rails db:migrate   # databases, no tenants
+bin/rails apartment:migrate                              # then the tenants
+```
+
+The variable accepts `true`, `false`, `1`, or `0` in any case; empty means unset. Any other value raises before the primary database migrates. When the hook is off, the task prints a line saying so and naming which setting turned it off. Neither setting affects an explicit `apartment:migrate`.
 
 ### Parallel Migrations
 

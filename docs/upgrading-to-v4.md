@@ -30,6 +30,8 @@ The block override and the configured provider accept different input shapes by 
 
 Dropping a tenant is a behaviour change worth checking before you upgrade. `drop_tenant` now runs on `ddl_role` like create does, because `DROP SCHEMA` requires ownership and the container is owned by `ddl_role`. If you drop tenants today from a role that happens to hold the privilege, that role is no longer the one executing the drop.
 
+v3's `Apartment.db_migrate_tenants = false`, set in the Rakefile before `load_tasks`, is now `config.db_migrate_tenants = false` in the `Apartment.configure` block, and `APARTMENT_DB_MIGRATE_TENANTS` overrides it for one run (see [Migrations](../README.md#migrations)). The hook it turns off is narrower in v4: tenants migrate after `db:migrate` and the primary database's `db:migrate:NAME` only. v3 also ran tenant tasks after `db:rollback`, `db:migrate:up`, `db:migrate:down`, `db:migrate:redo`, and `db:seed`, and before `db:drop`. v4 has no tenant counterpart for `db:migrate:up`, `db:migrate:down`, `db:migrate:redo`, or dropping every tenant (`apartment:drop` takes one name); run `apartment:rollback` or `apartment:seed` yourself where you relied on those.
+
 Config is frozen after `Apartment.configure`. No runtime mutation; attempting to change config values after boot raises `FrozenError`.
 
 Before/after:
