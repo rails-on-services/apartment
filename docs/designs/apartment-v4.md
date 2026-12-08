@@ -808,7 +808,7 @@ The upgrade guide (step 6) notes removing the `apartment-sidekiq` gem. Additiona
 
 Events follow the ActiveSupport::Notifications `"verb.namespace"` convention. The catalog of what the gem emits, with payloads, is [docs/observability.md](../observability.md#event-catalog); it is the only list kept current.
 
-Two events this design listed were never built. Nothing is emitted per tenant switch (`switch.apartment`): a v4 switch is an assignment to `Apartment::Current`. There is no periodic `pool_stats.apartment` either: pool counts come from `PoolManager#stats` and the gauges `Apartment::PoolObserver` samples.
+Two events this design listed were never built. Nothing is emitted per tenant switch (`switch.apartment`): a v4 switch is an assignment to `Apartment::Current`. Code that needs to act on a switch sets a `:switch` callback, which runs on every change of tenant ([Callbacks](../../README.md#callbacks)). There is no periodic `pool_stats.apartment` either: pool counts come from `PoolManager#stats` and the gauges `Apartment::PoolObserver` samples.
 
 ## Testing Strategy
 
