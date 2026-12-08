@@ -57,6 +57,19 @@ RSpec.describe(Apartment::Adapters::PostgresqlSchemaAdapter) do
     end
   end
 
+  # A tenant model's join to a pinned model runs on the tenant's connection on
+  # both paths, so the name is qualified on both (#525).
+  describe '#qualify_pinned_tables?' do
+    it 'returns true on the shared path' do
+      expect(adapter.qualify_pinned_tables?).to(be(true))
+    end
+
+    it 'returns true when force_separate_pinned_pool is true' do
+      reconfigure { |c| c.force_separate_pinned_pool = true }
+      expect(adapter.qualify_pinned_tables?).to(be(true))
+    end
+  end
+
   # Qualification itself lives in AbstractAdapter; this adapter only supplies
   # the qualifier. End-to-end table_name behaviour is covered for real (no
   # mutator mocks) in spec/unit/adapters/pinned_table_qualification_spec.rb.

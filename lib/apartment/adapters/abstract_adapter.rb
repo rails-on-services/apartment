@@ -120,6 +120,17 @@ module Apartment
         false
       end
 
+      # Whether pinned models get a table name qualified with
+      # pinned_table_qualifier. A separate question from which pool they use:
+      # SQL that a tenant model generates (a join, a subquery built from
+      # table_name) runs on the tenant's connection on either path, so where the
+      # default tenant's tables are reachable from there, the name has to point
+      # at them. Defaults to the shared path, where qualification is the only
+      # routing; PostgresqlSchemaAdapter qualifies on both.
+      def qualify_pinned_tables?
+        shared_pinned_connection?
+      end
+
       # Whether +conn+ sits in an aborted-transaction state that every subsequent
       # statement will fail against until the transaction ends. PostgreSQL is the
       # only supported engine with such a state (PQTRANS_INERROR); MySQL fails the
@@ -177,10 +188,10 @@ module Apartment
 
       # The namespace that makes the default tenant's tables reachable from any
       # tenant connection — a schema (PostgreSQL) or a database (MySQL).
-      # Subclasses must implement when shared_pinned_connection? returns true.
+      # Subclasses must implement when qualify_pinned_tables? returns true.
       def pinned_table_qualifier
         raise(NotImplementedError,
-              "#{self.class}#pinned_table_qualifier must be implemented when shared_pinned_connection? is true")
+              "#{self.class}#pinned_table_qualifier must be implemented when qualify_pinned_tables? is true")
       end
 
       # Qualify a pinned model's table_name so it targets the default tenant's
@@ -392,8 +403,9 @@ module Apartment
         base.respond_to?(:apartment_pinned?) && base.apartment_pinned?
       end
 
-      # Process all pinned models. When shared_pinned_connection? is true, qualifies
-      # table names for shared pool routing. Otherwise, establishes separate connections.
+      # Process all pinned models: a separate connection unless
+      # shared_pinned_connection?, a qualified table name when
+      # qualify_pinned_tables? (see process_pinned_model).
       def process_pinned_models
         return if Apartment.pinned_models.empty?
 
@@ -488,10 +500,13 @@ module Apartment
       # Process a single pinned model. Called by process_pinned_models (batch)
       # and by Apartment::Model.pin_tenant (when activated? is true).
       #
-      # When shared_pinned_connection? is true, qualifies the table name so
-      # the model uses the tenant's pool (preserving transactional integrity).
-      # Otherwise, establishes a separate connection pool (required when
-      # cross-database queries are impossible).
+      # When shared_pinned_connection? is false, establishes a separate
+      # connection pool (required when cross-database queries are impossible,
+      # or chosen with force_separate_pinned_pool so pinned writes stay out of
+      # tenant transactions); otherwise the model uses the tenant's pool,
+      # preserving transactional integrity. Independently, when
+      # qualify_pinned_tables? is true, qualifies the table name so SQL built
+      # from it reaches the default tenant's table from a tenant connection.
       def process_pinned_model(klass)
         # Ensure the concern is included — models registered via the
         # excluded_models shim may not have it yet. Uses apartment_mark_pinned!
@@ -511,10 +526,10 @@ module Apartment
         # them. Mark processed with a nil path so teardown skips it too.
         return klass.apartment_mark_processed! if inherits_pinned_table?(klass)
 
-        if shared_pinned_connection?
+        establish_pinned_connections(klass) unless shared_pinned_connection?
+        if qualify_pinned_tables?
           qualify_pinned_table_name(klass)
         else
-          establish_pinned_connections(klass)
           klass.apartment_mark_processed!
         end
       end

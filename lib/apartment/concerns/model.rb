@@ -172,7 +172,7 @@ module Apartment
 
       # Record that qualification has been applied, and how it must be undone.
       # Called by qualify_pinned_table_name (adapters) after mutations succeed,
-      # or by process_pinned_model after establish_connection on separate-pool path.
+      # or by process_pinned_model when the adapter does not qualify pinned tables.
       #
       # :computed — the pre-qualification name was reproducible by convention;
       #   restore by discarding the override and recomputing.
@@ -181,7 +181,8 @@ module Apartment
       # :prefix — an abstract base, qualified by broadcasting through
       #   table_name_prefix to the descendants that inherit its pin;
       #   +original_value+ is the prefix the app had set.
-      # nil — separate-pool models; nothing to undo.
+      # nil — the name was not qualified (separate-pool path on an adapter that
+      #   does not qualify, or a subclass sharing its base's table); nothing to undo.
       def apartment_mark_processed!(path = nil, original_value = nil)
         @apartment_pinned_processed = true
         @apartment_qualification_path = path
