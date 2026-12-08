@@ -775,11 +775,13 @@ module Apartment
       # looks a model's pool up by role, so without the others a pinned read
       # inside connected_to(role: :reading) raised
       # ActiveRecord::ConnectionNotDefined. Each one is built from that role's
-      # own config, pinned to the default tenant, so a model whose base class
-      # connects_to another database keeps that database. The writing role
-      # falls back to the adapter's base config only when the model inherits no
-      # writing pool. Building it from the base config regardless sent such a
-      # model's writes to the primary, the shape the README recommends pinning.
+      # own config, pinned to the default tenant. The writing role keeps the
+      # adapter's base config, which describes the primary, unless the model's
+      # connection belongs to a class other than ActiveRecord::Base: a base class
+      # that connects_to another database. Building it from the base config
+      # regardless sent such a model's writes to the primary, the shape the README
+      # recommends pinning. ApplicationRecord's own connects_to registers under
+      # ActiveRecord::Base, so the common shape keeps the base config.
       #
       # The writing pool goes through klass.establish_connection, which also
       # makes the model its own connection owner, and is registered under the
@@ -788,10 +790,12 @@ module Apartment
       # Rails opens for a GET, and :reading would then get the writing config.
       def establish_pinned_connections(klass)
         writing_role = ActiveRecord.writing_role
-        inherited = inherited_role_pools(klass, writing_role)
+        owner = klass.connection_specification_name
+        inherited = inherited_role_pools(owner, writing_role)
 
         writing_pool = inherited.delete(writing_role)
-        writing_config = writing_pool ? pinned_db_config(writing_pool.db_config) : pinned_model_config
+        own_database = writing_pool && owner != ActiveRecord::Base.name
+        writing_config = own_database ? pinned_db_config(writing_pool.db_config) : pinned_model_config
         ActiveRecord::Base.connected_to(role: writing_role) { klass.establish_connection(writing_config) }
 
         inherited.compact.each do |role, pool|
@@ -801,14 +805,14 @@ module Apartment
         end
       end
 
-      # The pool +klass+ inherits for the writing role and every other role the
-      # handler has a pool for; nil where it inherits none. Read before any
-      # pinned pool is established, while the model still resolves through its base.
-      def inherited_role_pools(klass, writing_role)
+      # The pool +owner+ (a connection_specification_name) has for the writing role
+      # and every other role the handler has a pool for; nil where it has none.
+      # Read before any pinned pool is established, while the model still
+      # resolves through its base.
+      def inherited_role_pools(owner, writing_role)
         handler = ActiveRecord::Base.connection_handler
-        name = klass.connection_specification_name
         roles = [writing_role, *handler.connection_pool_list(:all).map(&:role)].uniq
-        roles.index_with { |role| handler.retrieve_connection_pool(name, role: role, shard: ActiveRecord::Base.default_shard) }
+        roles.index_with { |role| handler.retrieve_connection_pool(owner, role: role, shard: ActiveRecord::Base.default_shard) }
       end
 
       # +db_config+ (an inherited pool's) with the connection pinned to the default
