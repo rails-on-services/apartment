@@ -81,19 +81,24 @@ module Apartment
       # answers from config.tenants_provider (the built-in validator's semantics
       # are in docs/upgrading-to-v4.md), so true means "in the tenant list", not
       # "the schema or database exists". The default tenant is exempt because
-      # tenants_provider need not list it. False for a blank name, and when
-      # Apartment is not configured (there is no list to be in).
+      # tenants_provider need not list it. False when Apartment is not configured
+      # (there is no list to be in), and for a blank name: blank means invalid, not
+      # the default tenant, so code that passes nil for the default should pass
+      # Tenant.default_tenant instead. A custom validator receives +name+ as given,
+      # as it did from the elevator (HostHash can return a Symbol); only the blank
+      # and default checks compare strings. Always true or false, whatever the
+      # validator returns.
       #
       #   raise(Apartment::TenantNotFound, name) unless Apartment::Tenant.valid?(name)
       def valid?(name)
-        name = name.to_s
-        return false if name.empty?
+        key = name.to_s
+        return false if key.empty?
 
         config = Apartment.config
         return false unless config
-        return true if name == config.default_tenant.to_s
+        return true if key == config.default_tenant.to_s
 
-        Apartment.tenant_validator.call(name)
+        Apartment.tenant_validator.call(name) ? true : false
       end
 
       # Reset to default tenant.

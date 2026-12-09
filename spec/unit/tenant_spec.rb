@@ -464,6 +464,18 @@ RSpec.describe(Apartment::Tenant) do
       expect(asked).to(eq(%w[acme ghost]))
     end
 
+    # The elevator passed a custom validator whatever the processor returned, and
+    # HostHash can return a Symbol. Only the blank and default checks compare strings.
+    it 'passes a custom tenant_validator the name as given' do
+      configure_validator(->(name) { [:acme].include?(name) })
+      expect(described_class.valid?(:acme)).to(be(true))
+    end
+
+    it 'returns true or false whatever a custom tenant_validator returns' do
+      configure_validator(->(name) { %w[acme].find { |known| known == name } })
+      expect([described_class.valid?('acme'), described_class.valid?('ghost')]).to(eq([true, false]))
+    end
+
     it 'accepts every name when tenant_validator is false' do
       configure_validator(false)
       expect(described_class.valid?('anything')).to(be(true))
