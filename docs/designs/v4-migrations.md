@@ -10,7 +10,7 @@ This spec covers the Migrator, schema dumper patch, schema cache generation, and
 - Fix Rails 8.1 `public.` prefix regression in `schema.rb` dumps
 - Support both `schema.rb` and `structure.sql` as schema formats
 - Provide schema cache generation (single canonical or per-tenant)
-- Wire into `db:migrate` and `db:migrate:DBNAME` for zero-config defaults while keeping `apartment:migrate` for full control
+- Wire into `db:migrate`, `db:migrate:DBNAME`, and `db:prepare` for zero-config defaults while keeping `apartment:migrate` for full control
 
 ## Context & Motivation
 
@@ -216,7 +216,7 @@ Schema cache generation is opt-in. The Migrator does not generate caches by defa
 
 1. **Thor CLI** (primary, most options): `apartment migrate --threads 8 --db-config db_manager` — Phase 6 deliverable, not implemented in Phase 4
 2. **`apartment:migrate` rake** (thin wrapper): delegates to Migrator with config defaults, supports `VERSION=` env var
-3. **`db:migrate` and `db:migrate:DBNAME` enhancement** (Rails-native hook): when Apartment is loaded, enhances them to also run `apartment:migrate` after the base migration
+3. **`db:migrate`, `db:migrate:DBNAME`, and `db:prepare` enhancement** (Rails-native hook): when Apartment is loaded, enhances them to also run `apartment:migrate` after the base task
 
 Thor commands are the canonical interface (Phase 6). Rake tasks are convenience wrappers. The `db:migrate` hook provides zero-config defaults.
 
@@ -230,13 +230,19 @@ apartment:rollback[2]                   # rollback 2 steps (matches existing v4.
 
 These delegate to the Migrator. The existing v4.rake tasks are updated to wire through the Migrator instead of direct adapter calls. The rake task checks `ActiveRecord.dump_schema_after_migration` before invoking the Migrator's schema dump phase (the module-level accessor, not the removed `ActiveRecord::Base` method; see [ros-apartment#342](https://github.com/rails-on-services/apartment/pull/342)).
 
-### `db:migrate` and `db:migrate:DBNAME` enhancement
+### `db:migrate`, `db:migrate:DBNAME`, and `db:prepare` enhancement
 
-When Apartment is configured, the Railtie enhances `db:migrate` and the primary database's `db:migrate:DBNAME` to also invoke `apartment:migrate`. This provides Rails-native compatibility without requiring users to know about Apartment's task namespace.
+When Apartment is configured, the Railtie enhances `db:migrate`, the primary database's `db:migrate:DBNAME`, and `db:prepare` to also invoke `apartment:migrate`. This provides Rails-native compatibility without requiring users to know about Apartment's task namespace.
 
 Both are needed. Rails defines `db:migrate:DBNAME` only when the environment has more than one database, so a single-database app has `db:migrate` alone. The primary is the config named `primary`, or else the first one (Rails' own rule), so it can be named anything. The names are read from `database.yml` through `ActiveRecord::Tasks::DatabaseTasks.setup_initial_database_yaml`, the source `databases.rake` defines the tasks from: `rake_tasks` blocks run before `ActiveRecord::Base.configurations` is loaded. Rake invokes `apartment:migrate` once per process, so running both tasks migrates the tenants once. An app that loads the gem without calling `Apartment.configure` gets no tenant pass.
 
-The enhancement must not interfere with other database configs (e.g., `db:migrate:ddl_workspace`). Only `db:migrate` is hooked: `db:rollback` and `db:seed` are not (`apartment:rollback` takes its own step argument, and hooking `db:seed` would reseed every tenant whenever the primary is seeded).
+`db:prepare` needs its own hook because it migrates through `DatabaseTasks.prepare_all` and never invokes `db:migrate`, and Rails' generated `bin/setup` and `bin/docker-entrypoint` both call it. Three decisions are specific to it:
+
+- **A new database.** When the database does not exist and a schema file does, `prepare_all` loads the schema and runs the seeds instead of migrating. The pass runs anyway: it runs after the seeds, which may have created the tenants `tenants_provider` returns, and on a database with no tenants it finds nothing to do.
+- **`VERSION`.** Under `db:prepare`, `VERSION` runs only the one pending migration it names (`db_configs_with_versions` drops every other version) and never reverts. `apartment:migrate VERSION` moves the primary and every tenant to that version in either direction, so no value passed on matches, and `VERSION=0` would revert everything `db:prepare` left alone. The hook skips the pass on any non-empty `VERSION` and prints a line saying so; a stray value, such as an app version exported as `VERSION`, is then visible rather than silently applied to tenants. A forward-only tenant mode was considered and deferred: it needs a Migrator mode, per-context `VERSION` validation so a stray value does not fail every boot, and a contract for rake's once-per-process invoke, all for a combination Rails does not document.
+- **Every boot.** `bin/docker-entrypoint` runs `db:prepare` on every container start, so the pass runs concurrently by default. The pass lock ("One pass at a time" above) makes that safe for cooperating Apartment migrators, and a pass with nothing pending takes no lock. Running `apartment:migrate` once in a release step, with `APARTMENT_AUTO_MIGRATE_TENANTS=false` on the app containers, stays the recommendation.
+
+The enhancement must not interfere with other database configs (e.g., `db:migrate:ddl_workspace`). Only the tasks that migrate the primary are hooked: `db:rollback` and `db:seed` are not (`apartment:rollback` takes its own step argument, and hooking `db:seed` would reseed every tenant whenever the primary is seeded).
 
 **Idempotency:** If `db:migrate:primary` triggers `apartment:migrate`, and the user then runs `apartment:migrate` directly, the Migrator checks for pending migrations per tenant. Tenants already up-to-date return `:skipped`. Phase 1 (primary database migration) also checks for pending migrations before executing. Running the Migrator twice is safe and fast.
 
@@ -298,7 +304,7 @@ Against PostgreSQL (schema-based) and SQLite (file-based):
 - Partial failure: one tenant has broken migration, others succeed, verify `MigrationRun` reflects both
 - Schema dump: run Migrator, verify `schema.rb` has no `public.` prefix; verify `structure.sql` is clean
 - Idempotency: run Migrator twice, second run returns all `:skipped` results
-- Version targeting: `VERSION=` env var, read through Rails' `DatabaseTasks.check_target_version` and `target_version` (empty is latest, `0` is zero, malformed raises), passed through to `context.migrate`. The `db:migrate` hook skips the tenant pass for `VERSION=0`.
+- Version targeting: `VERSION=` env var, read through Rails' `DatabaseTasks.check_target_version` and `target_version` (empty is latest, `0` is zero, malformed raises), passed through to `context.migrate`. The `db:migrate` hook skips the tenant pass for `VERSION=0`, and the `db:prepare` hook for any `VERSION`.
 
 **Deferred to Phase 5:**
 - RBAC flow: `migration_db_config: :db_manager`, verify DDL runs with elevated credentials, runtime pools use `app_user` (PostgreSQL only)
@@ -317,7 +323,7 @@ lib/apartment/
 ├── schema_dumper_patch.rb   # NEW — Rails 8.1 public. prefix stripping
 ├── config.rb                # MODIFY — new config keys
 ├── tasks/v4.rake            # MODIFY — wire through Migrator
-├── railtie.rb               # MODIFY — db:migrate and db:migrate:DBNAME enhancement hooks
+├── railtie.rb               # MODIFY — db:migrate, db:migrate:DBNAME, and db:prepare enhancement hooks
 
 spec/unit/
 ├── migrator_spec.rb         # NEW

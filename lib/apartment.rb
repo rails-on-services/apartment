@@ -167,8 +167,8 @@ module Apartment # rubocop:disable Metrics/ModuleLength
 
     AUTO_MIGRATE_TENANTS_ENV = 'APARTMENT_AUTO_MIGRATE_TENANTS'
 
-    # Whether db:migrate also migrates the tenants: APARTMENT_AUTO_MIGRATE_TENANTS when it is
-    # set, else config.auto_migrate_tenants. The Railtie's hook reads it, and an app's own
+    # Whether db:migrate and db:prepare also migrate the tenants: APARTMENT_AUTO_MIGRATE_TENANTS
+    # when it is set, else config.auto_migrate_tenants. The Railtie's hook reads it, and an app's own
     # hooks can read it to honour the same switch. It answers the setting, not which tasks
     # Apartment hooks, and an explicit apartment:migrate runs whatever it says.
     #

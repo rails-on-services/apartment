@@ -166,7 +166,7 @@ See the [Elevators](#elevators) section for available options.
 
 `check_pending_migrations`: raise `PendingMigrationError` in local environments when a tenant has unapplied migrations (default: true).
 
-`auto_migrate_tenants`: run `apartment:migrate` after `db:migrate` and the primary database's `db:migrate:NAME` (default: true). It does not govern an explicit `apartment:migrate`, which always runs, or `Tenant.create`. Set it to false when you migrate tenants as a separate step; see [Migrations](#migrations) for the environment variable that overrides it for one run.
+`auto_migrate_tenants`: run `apartment:migrate` after `db:migrate`, the primary database's `db:migrate:NAME`, and `db:prepare` (default: true). It does not govern an explicit `apartment:migrate`, which always runs, or `Tenant.create`. Set it to false when you migrate tenants as a separate step; see [Migrations](#migrations) for the environment variable that overrides it for one run.
 
 ### Advanced
 
@@ -360,7 +360,7 @@ Rake tasks:
 - `apartment:seed`: seed all tenants
 - `apartment:rollback`: rollback last migration on all tenants
 
-The Railtie hooks `db:migrate`, and the primary database's `db:migrate:NAME` in a multi-database app, so that tenant migrations run after the primary database migrates. The primary is the database named `primary`, or else the first one configured.
+The Railtie hooks `db:migrate`, the primary database's `db:migrate:NAME` in a multi-database app, and `db:prepare`, so that tenant migrations run after the primary database migrates. The primary is the database named `primary`, or else the first one configured. Rails' generated `bin/setup` and `bin/docker-entrypoint` call `db:prepare`. When `db:prepare` creates the database and loads its schema instead of migrating, the tenant pass still runs, after the seeds, which may have created tenants.
 
 To migrate tenants as a separate step instead, turn the hook off with `config.auto_migrate_tenants = false`, or for one run with `APARTMENT_AUTO_MIGRATE_TENANTS`, which overrides the config in either direction:
 
@@ -371,7 +371,9 @@ bin/rails apartment:migrate                                # then the tenants
 
 The variable accepts `true`, `false`, `1`, or `0` in any case; empty means unset. Any other value raises before the primary database migrates. When the hook is off, the task prints a line saying so and naming which setting turned it off. Neither setting affects an explicit `apartment:migrate`.
 
-An app whose own tenant hooks should follow the same switch, say seeding tenants after `db:seed` only when they migrate with the database, can ask `Apartment.auto_migrate_tenants?`. It returns the variable's value when set and the config otherwise, re-reading the variable on every call, and raises `Apartment::ConfigurationError` on a value the variable cannot hold or when Apartment is not configured. It answers the setting only; Apartment still hooks just the migrate tasks above. Ask it in a prerequisite, as Apartment's own hook does, so a bad value raises before your task does any work:
+Because `bin/docker-entrypoint` runs `db:prepare` on every container boot, each container runs the tenant pass unless you turn it off. To migrate tenants once per deploy, set `APARTMENT_AUTO_MIGRATE_TENANTS=false` on the app containers and run `bin/rails apartment:migrate` in your release step. A release step that inherits the variable from the containers skips the tenants in `db:prepare` and `db:migrate` too, so it has to call `apartment:migrate` itself.
+
+An app whose own tenant hooks should follow the same switch, say seeding tenants after `db:seed` only when they migrate with the database, can ask `Apartment.auto_migrate_tenants?`. It returns the variable's value when set and the config otherwise, re-reading the variable on every call, and raises `Apartment::ConfigurationError` on a value the variable cannot hold or when Apartment is not configured. It answers the setting only; Apartment still hooks just the tasks above. Ask it in a prerequisite, as Apartment's own hook does, so a bad value raises before your task does any work:
 
 ```ruby
 # lib/tasks/tenant_seed.rake
@@ -385,6 +387,8 @@ end
 ```
 
 `apartment:migrate` reads `VERSION` as Rails does: empty means latest, `0` means zero, and a malformed value raises before anything migrates. So `db:migrate VERSION=20260101000000` migrates the tenants to the same version as the primary. `db:migrate VERSION=0` is the exception: it reverts the primary and leaves the tenants at their current version, with a line saying so, because `tenants_provider` usually reads a table that revert just dropped.
+
+`db:prepare` with any `VERSION` set leaves the tenants alone, with a line saying so. Under `db:prepare`, `VERSION` runs only the one pending migration it names and never reverts, while `apartment:migrate VERSION` moves the primary and every tenant to that version in either direction, so passing the value on could revert what `db:prepare` left alone. Unset `VERSION` and run `apartment:migrate` to migrate the tenants.
 
 ### Parallel Migrations
 

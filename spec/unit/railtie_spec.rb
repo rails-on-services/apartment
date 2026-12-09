@@ -288,6 +288,18 @@ if railtie_loaded
         expect(migrated).to(eq(['db:migrate', :tenants]))
       end
 
+      # Rails' generated bin/docker-entrypoint and bin/setup call db:prepare, which migrates through
+      # DatabaseTasks.prepare_all and never invokes db:migrate.
+      it 'hooks db:prepare' do
+        stub_databases('db_master')
+        define_migrate_tasks('db:migrate', 'db:prepare')
+
+        Apartment::Railtie.enhance_migrate_tasks!
+        Rake::Task['db:prepare'].invoke
+
+        expect(migrated).to(eq(['db:prepare', :tenants]))
+      end
+
       it "hooks the primary database's own task, not the others'" do
         stub_databases('primary', 'animals')
         define_migrate_tasks('db:migrate', 'db:migrate:primary', 'db:migrate:animals')
@@ -416,6 +428,25 @@ if railtie_loaded
           expect(migrated).to(be_empty)
         end
 
+        it 'governs db:prepare the same way' do
+          define_migrate_tasks('db:prepare')
+          ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = 'false'
+          Apartment::Railtie.enhance_migrate_tasks!
+
+          expect { Rake::Task['db:prepare'].invoke }
+            .to(output(/db:prepare did not migrate tenants \(APARTMENT_AUTO_MIGRATE_TENANTS=false\)/).to_stdout)
+          expect(migrated).to(eq(['db:prepare']))
+        end
+
+        it 'rejects any other value before db:prepare prepares anything' do
+          define_migrate_tasks('db:prepare')
+          ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = 'no'
+          Apartment::Railtie.enhance_migrate_tasks!
+
+          expect { Rake::Task['db:prepare'].invoke }.to(raise_error(Apartment::ConfigurationError))
+          expect(migrated).to(be_empty)
+        end
+
         it 'never stops an explicit apartment:migrate' do
           ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = 'false'
           Apartment::Railtie.enhance_migrate_tasks!
@@ -435,8 +466,26 @@ if railtie_loaded
 
         before do
           stub_databases('db_master')
-          define_migrate_tasks('db:migrate')
+          define_migrate_tasks('db:migrate', 'db:prepare')
           Apartment::Railtie.enhance_migrate_tasks!
+        end
+
+        # Under db:prepare, VERSION runs only the one pending migration it names and never reverts.
+        # apartment:migrate VERSION moves the primary and every tenant to that version in either
+        # direction, so passing it on could revert what db:prepare left alone.
+        ['20260101000000', '0', '1.2.3'].each do |version|
+          it "skips the tenants after db:prepare VERSION=#{version}, and says how to migrate them" do
+            ENV['VERSION'] = version
+            line = "db:prepare did not migrate tenants (VERSION=#{version}). Unset VERSION and run apartment:migrate"
+            expect { Rake::Task['db:prepare'].invoke }.to(output(/#{Regexp.escape(line)}/).to_stdout)
+            expect(migrated).to(eq(['db:prepare']))
+          end
+        end
+
+        it 'migrates the tenants after db:prepare with an empty VERSION' do
+          ENV['VERSION'] = ''
+          Rake::Task['db:prepare'].invoke
+          expect(migrated).to(eq(['db:prepare', :tenants]))
         end
 
         # Rails has just reverted the primary to zero; migrating the tenants would migrate it straight back up
@@ -567,6 +616,34 @@ if railtie_loaded
         expect(status.success?).to(be(false))
         expect(output).to(include('APARTMENT_AUTO_MIGRATE_TENANTS must be true, false, 1, or 0, got: "nope"'))
         expect(output).not_to(include('primary migrated'))
+      end
+
+      # With no schema file, db:prepare creates the database and runs its migrations.
+      it 'migrates the tenants after db:prepare migrates the primary' do
+        write_app({ 'db_master' => { 'database' => 'db/master.sqlite3' } })
+
+        expect(rake('db:prepare')).to(eq(['db_master migrated', 'tenants migrated']))
+      end
+
+      # With a schema file and no database, db:prepare loads the schema and runs the seeds instead of
+      # migrating. The pass still runs, after the seeds, which may have created tenants.
+      it 'migrates the tenants after db:prepare loads the schema into a new database' do
+        write_app({ 'db_master' => { 'database' => 'db/master.sqlite3' } })
+        rake('db:prepare')
+        expect(File).to(exist(File.join(app_dir, 'db/schema.rb')))
+        FileUtils.rm_f(File.join(app_dir, 'db/master.sqlite3'))
+
+        expect(rake('db:prepare')).to(eq(['tenants migrated']))
+      end
+
+      it 'leaves the tenants alone after db:prepare VERSION=20260101000000, and says so' do
+        write_app({ 'db_master' => { 'database' => 'db/master.sqlite3' } })
+
+        output, status = run_rake('db:prepare', env: { 'VERSION' => '20260101000000' })
+        expect(status.success?).to(be(true))
+        expect(output).to(include('db_master migrated'))
+        expect(output).to(include('db:prepare did not migrate tenants (VERSION=20260101000000)'))
+        expect(output).not_to(include('tenants migrated'))
       end
 
       it 'leaves the tenants alone after db:migrate VERSION=0' do
