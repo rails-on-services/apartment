@@ -369,6 +369,19 @@ bin/rails apartment:migrate                              # then the tenants
 
 The variable accepts `true`, `false`, `1`, or `0` in any case; empty means unset. Any other value raises before the primary database migrates. When the hook is off, the task prints a line saying so and naming which setting turned it off. Neither setting affects an explicit `apartment:migrate`.
 
+An app that adds its own tenant hooks, say after `db:seed`, can follow the same switch with `Apartment.db_migrate_tenants?`. It returns the variable's value when set and the config otherwise, re-reading the variable on every call, and raises `Apartment::ConfigurationError` on a value the variable cannot hold or when Apartment is not configured. It answers the setting only; Apartment still hooks just the migrate tasks above. Ask it in a prerequisite, as Apartment's own hook does, so a bad value raises before your task does any work:
+
+```ruby
+# lib/tasks/tenant_seed.rake
+task tenant_pass_check: :environment do
+  Apartment.db_migrate_tenants? # raises here, before db:seed runs, on a value it cannot read
+end
+
+Rake::Task['db:seed'].enhance([:tenant_pass_check]) do
+  Rake::Task['apartment:seed'].invoke if Apartment.db_migrate_tenants?
+end
+```
+
 ### Parallel Migrations
 
 For applications with many schemas:

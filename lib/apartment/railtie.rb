@@ -153,15 +153,16 @@ module Apartment
     #
     # config.db_migrate_tenants = false turns the tenant pass off, and
     # APARTMENT_DB_MIGRATE_TENANTS overrides the config for one run in either
-    # direction. An explicit apartment:migrate always runs. The environment
-    # variable is parsed in a prerequisite, so a value it cannot read raises
-    # before the primary database migrates rather than after.
+    # direction; Apartment.db_migrate_tenants? resolves the two. An explicit
+    # apartment:migrate always runs. The prerequisite asks first, so a value the
+    # variable cannot hold raises before the primary database migrates rather
+    # than after.
     def self.enhance_migrate_tasks!
       task_names = ['db:migrate', primary_migrate_task_name].compact.select { |name| Rake::Task.task_defined?(name) }
       return if task_names.empty?
 
       check = Rake::Task.define_task('apartment:check_db_migrate_tenants') do
-        db_migrate_tenants_from_env if Apartment.config
+        Apartment.db_migrate_tenants? if Apartment.config
       end
 
       task_names.each do |task_name|
@@ -172,34 +173,11 @@ module Apartment
     def self.migrate_tenants_after(task_name)
       return unless Apartment.config
 
-      migrate, source = db_migrate_tenants_setting
+      migrate, source = Apartment.db_migrate_tenants_setting
       if migrate
         Rake::Task['apartment:migrate'].invoke if Rake::Task.task_defined?('apartment:migrate')
       else
         puts("[Apartment] #{task_name} did not migrate tenants (#{source}). Run apartment:migrate to migrate them.")
-      end
-    end
-
-    DB_MIGRATE_TENANTS_ENV = 'APARTMENT_DB_MIGRATE_TENANTS'
-
-    # [migrate?, where that answer came from]. The environment variable wins when set.
-    def self.db_migrate_tenants_setting
-      from_env = db_migrate_tenants_from_env
-      return [from_env, "#{DB_MIGRATE_TENANTS_ENV}=#{ENV.fetch(DB_MIGRATE_TENANTS_ENV).strip}"] unless from_env.nil?
-
-      [Apartment.config.db_migrate_tenants, "config.db_migrate_tenants = #{Apartment.config.db_migrate_tenants}"]
-    end
-
-    # nil when unset or blank; true or false from true/false/1/0 in any case; raises otherwise.
-    def self.db_migrate_tenants_from_env
-      raw = ENV.fetch(DB_MIGRATE_TENANTS_ENV, '').strip
-      return if raw.empty?
-
-      case raw.downcase
-      when 'true', '1' then true
-      when 'false', '0' then false
-      else
-        raise(ConfigurationError, "#{DB_MIGRATE_TENANTS_ENV} must be true, false, 1, or 0, got: #{raw.inspect}")
       end
     end
 
