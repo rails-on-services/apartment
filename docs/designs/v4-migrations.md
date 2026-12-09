@@ -298,7 +298,7 @@ Against PostgreSQL (schema-based) and SQLite (file-based):
 - Partial failure: one tenant has broken migration, others succeed, verify `MigrationRun` reflects both
 - Schema dump: run Migrator, verify `schema.rb` has no `public.` prefix; verify `structure.sql` is clean
 - Idempotency: run Migrator twice, second run returns all `:skipped` results
-- Version targeting: `VERSION=` env var passed through to `context.migrate`
+- Version targeting: `VERSION=` env var, read through Rails' `DatabaseTasks.check_target_version` and `target_version` (empty is latest, `0` is zero, malformed raises), passed through to `context.migrate`. The `db:migrate` hook skips the tenant pass for `VERSION=0`.
 
 **Deferred to Phase 5:**
 - RBAC flow: `migration_db_config: :db_manager`, verify DDL runs with elevated credentials, runtime pools use `app_user` (PostgreSQL only)

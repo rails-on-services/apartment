@@ -382,6 +382,8 @@ Rake::Task['db:seed'].enhance([:tenant_pass_check]) do
 end
 ```
 
+`apartment:migrate` reads `VERSION` as Rails does: empty means latest, `0` means zero, and a malformed value raises before anything migrates. So `db:migrate VERSION=20260101000000` migrates the tenants to the same version as the primary. `db:migrate VERSION=0` is the exception: it reverts the primary and leaves the tenants at their current version, with a line saying so, because `tenants_provider` usually reads a table that revert just dropped.
+
 ### Parallel Migrations
 
 For applications with many schemas:

@@ -325,6 +325,37 @@ if railtie_loaded
           expect(migrated).to(eq([:tenants]))
         end
       end
+
+      describe 'VERSION' do
+        around do |example|
+          original = ENV.fetch('VERSION', nil)
+          example.run
+        ensure
+          ENV['VERSION'] = original
+        end
+
+        before do
+          stub_databases('db_master')
+          define_migrate_tasks('db:migrate')
+          Apartment::Railtie.enhance_migrate_tasks!
+        end
+
+        # Rails has just reverted the primary to zero; migrating the tenants would migrate it straight back up
+        it 'skips the tenants after VERSION=0, and says so' do
+          ENV['VERSION'] = '0'
+          expect { Rake::Task['db:migrate'].invoke }
+            .to(output(/db:migrate did not migrate tenants \(VERSION=0\)/).to_stdout)
+          expect(migrated).to(eq(['db:migrate']))
+        end
+
+        ['', '20260101000000'].each do |version|
+          it "migrates the tenants after VERSION=#{version.inspect}" do
+            ENV['VERSION'] = version
+            Rake::Task['db:migrate'].invoke
+            expect(migrated).to(eq(['db:migrate', :tenants]))
+          end
+        end
+      end
     end
 
     # The examples above call enhance_migrate_tasks! on hand-made tasks. These load a real Rails
@@ -344,7 +375,11 @@ if railtie_loaded
 
       after { FileUtils.rm_rf(app_dir) }
 
-      def write_app(databases)
+      def write_app(databases, stub_tenant_migrate: true)
+        stub = <<~RUBY
+          Rake::Task['apartment:migrate'].clear_actions
+          Rake::Task['apartment:migrate'].enhance { puts 'tenants migrated' }
+        RUBY
         write_file('Rakefile', <<~RUBY)
           $LOAD_PATH.unshift(#{File.expand_path('../../lib', __dir__).inspect})
           require 'rails'
@@ -360,8 +395,7 @@ if railtie_loaded
 
           Rails.application.load_tasks
 
-          Rake::Task['apartment:migrate'].clear_actions
-          Rake::Task['apartment:migrate'].enhance { puts 'tenants migrated' }
+          #{stub if stub_tenant_migrate}
         RUBY
         write_file('config/environment.rb', 'Rails.application.initialize!')
         write_file('config/initializers/apartment.rb', <<~RUBY)
@@ -401,12 +435,12 @@ if railtie_loaded
       end
 
       def write_multi_database_app
-        write_app('primary' => { 'database' => 'db/primary.sqlite3' },
-                  'animals' => { 'database' => 'db/animals.sqlite3', 'migrations_paths' => 'db/animals_migrate' })
+        write_app({ 'primary' => { 'database' => 'db/primary.sqlite3' },
+                    'animals' => { 'database' => 'db/animals.sqlite3', 'migrations_paths' => 'db/animals_migrate' } })
       end
 
       it 'migrates the tenants after db:migrate in a single-database app' do
-        write_app('db_master' => { 'database' => 'db/master.sqlite3' })
+        write_app({ 'db_master' => { 'database' => 'db/master.sqlite3' } })
 
         expect(rake('db:migrate')).to(eq(['db_master migrated', 'tenants migrated']))
       end
@@ -434,6 +468,28 @@ if railtie_loaded
         expect(status.success?).to(be(false))
         expect(output).to(include('APARTMENT_AUTO_MIGRATE_TENANTS must be true, false, 1, or 0, got: "nope"'))
         expect(output).not_to(include('primary migrated'))
+      end
+
+      it 'leaves the tenants alone after db:migrate VERSION=0' do
+        write_app({ 'db_master' => { 'database' => 'db/master.sqlite3' } })
+        rake('db:migrate')
+
+        output, status = run_rake('db:migrate', env: { 'VERSION' => '0' })
+        expect(status.success?).to(be(true))
+        expect(output).to(include('db:migrate did not migrate tenants (VERSION=0)'))
+        expect(output).not_to(include('tenants migrated'))
+      end
+
+      # The symptom #521 reported, end to end: with the real apartment:migrate, which reads VERSION
+      # itself, the primary must still be at zero after the hook has run.
+      it 'keeps the primary at zero after db:migrate VERSION=0 with the real apartment:migrate' do
+        write_app({ 'db_master' => { 'database' => 'db/master.sqlite3' } }, stub_tenant_migrate: false)
+        rake('db:migrate')
+        rake('db:migrate', env: { 'VERSION' => '0' })
+
+        output, status = run_rake('db:version')
+        expect(status.success?).to(be(true))
+        expect(output).to(include('Current version: 0'))
       end
     end
 
