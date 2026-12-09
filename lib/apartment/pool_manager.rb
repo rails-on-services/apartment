@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'concurrent'
+require_relative 'instrumentation'
 
 module Apartment
   class PoolManager
@@ -22,7 +23,14 @@ module Apartment
     def fetch_or_create(tenant_key, &)
       return fetch_or_admit(tenant_key, &) if @admission_controller
 
-      touch_and_return(tenant_key, @pools.compute_if_absent(tenant_key, &))
+      created = false
+      pool = @pools.compute_if_absent(tenant_key) do
+        created = true
+        yield
+      end
+      touch(tenant_key)
+      instrument_pool_create(tenant_key) if created
+      pool
     end
 
     def get(tenant_key)
@@ -174,15 +182,33 @@ module Apartment
       existing = @pools[tenant_key]
       return touch_and_return(tenant_key, existing) if existing
 
-      @create_mutex.synchronize do
+      pool = @create_mutex.synchronize do
         cached = @pools[tenant_key]
         return touch_and_return(tenant_key, cached) if cached
 
         @admission_controller.admit!(tenant_key)
-        pool = yield
-        @pools[tenant_key] = pool
-        touch_and_return(tenant_key, pool)
+        new_pool = yield
+        @pools[tenant_key] = new_pool
+        # Stamped under the lock that inserted it, unlike the uncapped path, so a
+        # later admission never counts this pool in current while its LRU scan,
+        # which reads timestamps, cannot see it.
+        touch_and_return(tenant_key, new_pool)
       end
+      instrument_pool_create(tenant_key)
+      pool
+    end
+
+    # Fired once per cold create, after the pool is tracked and outside the
+    # creation lock (the map's write lock uncapped, @create_mutex capped), so a
+    # slow subscriber does not hold up every other creator, and one that
+    # resolves another pool gets no ThreadError from a recursive lock. It runs
+    # before the caller has leased the new pool, though: under a cap, an
+    # admission it triggers can evict that pool, and the caller then gets a pool
+    # nothing tracks. Subscribers record the event; they do not resolve pools.
+    # +tenant:+ is the pool key, as on evict. A raising subscriber is warned,
+    # not raised: the pool is already tracked.
+    def instrument_pool_create(tenant_key)
+      Instrumentation.instrument_isolated(:pool_create, tenant: tenant_key)
     end
 
     def touch_and_return(tenant_key, pool)

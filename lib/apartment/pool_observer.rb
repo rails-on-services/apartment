@@ -15,8 +15,9 @@ module Apartment
     # payload: the raw notification payload (counters) or {} (gauges).
     Sample = Data.define(:name, :kind, :value, :dimensions, :payload)
 
-    # Pool-lifecycle events forwarded as counters (value 1 each).
-    COUNTER_EVENTS = %i[create evict cap_unmet skip_evict reaper_stopped].freeze
+    # Pool-lifecycle events forwarded as counters (value 1 each). :create is
+    # tenant creation (Tenant.create); :pool_create is a tenant pool being built.
+    COUNTER_EVENTS = %i[create pool_create evict cap_unmet skip_evict reaper_stopped].freeze
 
     # Build, subscribe, and (optionally) start the gauge sampler. Returns the
     # observer; call #stop! to tear it down. Idempotent subscription is NOT

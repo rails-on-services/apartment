@@ -99,7 +99,7 @@ Single change, in `lib/apartment/migrator.rb`, `migrate_tenant` only:
    best-effort private helper `release_tenant_pool_connection(tenant, tenant_pool)`.
    It `release_connection`s the captured pool, rescues any error, and `warn`s with
    the tenant name inside a nested rescue (a broken `$stderr` raises `IOError`, a
-   `StandardError`) — the same guard `instrument_failure` applies to its own warn,
+   `StandardError`) — the same guard `Instrumentation.instrument_isolated` (which `instrument_failure` calls) applies to its own warn,
    so a release failure can never mask the migration error or the returned `Result`.
 
 `release_connection` / `lease_connection` are public

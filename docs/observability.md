@@ -17,15 +17,18 @@ All events are namespaced `<name>.apartment` and published through
 
 | Event | When fired | Payload keys |
 |---|---|---|
-| `create.apartment` | After a tenant schema/database is created | `tenant:` |
+| `create.apartment` | After a tenant schema/database is created (tenant creation, not pool creation) | `tenant:` |
 | `drop.apartment` | After a tenant schema/database is dropped | `tenant:` |
+| `pool_create.apartment` | After a tenant pool is built and tracked by the pool manager, once per cold create | `tenant:` (the pool key, `"<tenant>:<role>"`, as on `evict`) |
 | `evict.apartment` | After a tenant pool is removed from the pool manager | `tenant:`, `reason:` (`:idle`, `:lru`, `:admission`) |
-| `cap_unmet.apartment` | When the pool cap cannot be met by eviction (soft-cap breach) | `max_total:`, `current:`, `unevicted:`; plus `skipped:` (`{ pinned:, in_use:, default: }`) on the admission path |
+| `cap_unmet.apartment` | When the pool cap cannot be met by eviction (soft-cap breach) | `max_total:`, `current:`, `unevicted:`; plus `skipped:` (`{ pinned:, in_use:, default: }`) and `in_use_breakdown:` (`{ leased:, open_transaction: }`) on the admission path |
 | `skip_evict.apartment` | When a candidate pool is skipped during a **timer** eviction pass | `tenant:`, `reason:` (`:pinned`, `:in_use`), `eviction_reason:` (`:idle`, `:lru`); plus `busy_connections:` and `open_transactions:` when `reason: :in_use` |
 | `reaper_stopped.apartment` | When the background reaper is deactivated in the test environment | `reason:` (`:test_env`) |
 | `transaction_taint.apartment` | When a tenant connection is checked in while in an aborted transaction (PostgreSQL `PQTRANS_INERROR`) and is reset | `tenant:`, `pool_key:`, `open_transactions:`, `healed:` |
 | `migrate_tenant.apartment` | After migrations run for one tenant (or the primary) | `tenant:`, `versions:` (array of migration version integers) |
 | `migrate_tenant_failed.apartment` | When a tenant (or the primary) migration raises | `tenant:`, `error:` (the raised exception), `duration:` (seconds) |
+
+**A raising subscriber to `pool_create`, `evict`, or `cap_unmet` is warned, not raised.** `ActiveSupport::Notifications` re-raises a subscriber's error into the code that fired the event, once every subscriber has run. These three fire after the change they describe has happened (the pool is built and tracked, the pool is gone, the breach is allowed), so a raise could not undo it and would only fail the work that triggered it: the first query in a cold tenant, an admission scan, or a reaper pass. Apartment writes `[Apartment::Instrumentation] <event>.apartment subscriber raised <class>: <message>` to stderr instead; you lose that notification, not the request. Process-control exceptions (`SystemExit`, `Interrupt`) and bare `Exception` subclasses still propagate. The other events are not isolated, apart from `migrate_tenant_failed` (see below): a subscriber's error reaches whatever fired the event, so keep those subscribers non-raising.
 
 ### `transaction_taint.apartment` — what to do when it fires
 
@@ -101,6 +104,10 @@ not saturation: `in_use` means "leased to an execution context", not "running a
 query", so a fan-out that never releases between tenants shows every pool it has
 visited as busy. See "Iterating tenants" in the README.
 
+**`in_use_breakdown:` splits `in_use` by what is holding each pool.** `open_transaction:` counts pools where at least one connection has a transaction open, whether or not that connection is still leased; `leased:` counts the rest, pools held only by a connection leased with no transaction open. The two always sum to `skipped[:in_use]`. The split sits beside `skipped:` rather than inside it so the tally's buckets still sum to `current`. A breach dominated by `leased:` is the leased-connection leak above; one dominated by `open_transaction:` means that many pools had a transaction in flight when the cap was hit. Like `skipped:`, it describes the final scan only, and only the admission path carries it: on the timer paths, each `skip_evict` already reports `busy_connections` and `open_transactions` for its own pool.
+
+**`pool_create` counts pool churn.** It fires once per tenant pool built, on the uncapped and capped paths alike, so comparing it with `evict` shows how often a process rebuilds pools it recently dropped. Before it existed, churn could only be inferred from `evict` counts.
+
 **`skip_evict` reason detail:** `:pinned` means Rails' transactional-fixture
 machinery has pinned the pool (`@pinned_connection` is set). `:in_use` means at
 least one connection is leased or holds an open transaction; `busy_connections`
@@ -159,12 +166,7 @@ $apartment_observer = Apartment::PoolObserver.install!(
 `install!` returns the observer. Store it somewhere accessible so you can call
 `stop!` on shutdown (see teardown below).
 
-The `sink` runs **inline on the thread that emitted the event** — for `evict` /
-`cap_unmet` / `skip_evict` that can be the reaper thread or, during admission, a
-request thread holding the pool-creation lock. Keep the sink **non-blocking**:
-enqueue to your metrics client and return. A sink that does slow synchronous I/O
-will stall pool reaping/admission. (It never *raises* into the gem — failures are
-rescued — but it can *block*.)
+The `sink` runs **inline on the thread that emitted the event** — for `evict` / `cap_unmet` / `skip_evict` that can be the reaper thread or, during admission, a request thread holding the pool-creation lock. `pool_create` runs on the thread that built the pool, after that lock is released but before the caller has used the pool: a subscriber that resolves another tenant's pool can, under a pool cap (`max_tenant_pools` or `max_tenant_connections`), trigger an admission that evicts the pool just built, so record the event and do nothing else there. Keep the sink **non-blocking**: enqueue to your metrics client and return. A sink that does slow synchronous I/O will stall pool reaping/admission. (It never *raises* into the gem — failures are rescued — but it can *block*.)
 
 #### Preforking servers (Puma cluster, Unicorn, Sidekiq with preload)
 
@@ -208,8 +210,7 @@ Apartment::PoolObserver::Sample
 | `dimensions` | `Hash` | Curated subset of payload suitable for metric tags |
 | `payload` | `Hash` | Raw notification payload (counters) or `{}` (gauges) |
 
-**Counter names** (one per event, `value: 1`): `:create`, `:evict`,
-`:cap_unmet`, `:skip_evict`, `:reaper_stopped`.
+**Counter names** (one per event, `value: 1`): `:create`, `:pool_create`, `:evict`, `:cap_unmet`, `:skip_evict`, `:reaper_stopped`. `:create` counts tenant creation (`Tenant.create`); a metric meant to count pools built belongs on `:pool_create`.
 
 **Gauge names** (from the periodic sampler): `:tenant_pools_live` (`value` =
 `PoolManager#stats[:total_pools]`), `:backend_connections` (`value` = your
