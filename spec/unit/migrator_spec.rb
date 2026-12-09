@@ -117,12 +117,18 @@ RSpec.describe(Apartment::Migrator::MigrationRun) do
 end
 
 RSpec.describe(Apartment::Migrator) do
+  # The real lock opens its own database connection; spec/unit/migration_lock_spec.rb
+  # covers it, and the integration specs run it against PostgreSQL and MySQL.
+  let(:pass_lock) { instance_double(Apartment::MigrationLock, acquire!: nil, release: nil) }
+
   before do
     Apartment.configure do |c|
       c.tenant_strategy = :schema
       c.tenants_provider = -> { %w[acme beta] }
       c.default_tenant = 'public'
     end
+    allow(ActiveRecord::Base).to(receive(:connection_db_config).and_return(:primary_db_config))
+    allow(Apartment::MigrationLock).to(receive(:new).and_return(pass_lock))
   end
 
   describe '#initialize' do
@@ -256,6 +262,69 @@ RSpec.describe(Apartment::Migrator) do
         # With a version target, migrate is called even if needs_migration? is false
         # (could be a rollback to an older version)
         expect(result.results.map(&:status)).to(all(eq(:success)))
+      end
+    end
+
+    describe 'pass lock' do
+      def contended = ActiveRecord::ConcurrentMigrationError.new('another Apartment migration pass')
+
+      it 'builds the lock from the primary config, captured before any tenant switch' do
+        migrator.run
+        expect(Apartment::MigrationLock).to(have_received(:new).with(:primary_db_config))
+      end
+
+      it 'takes no lock when nothing is pending, so concurrent no-op passes never contend' do
+        allow(mock_migration_context).to(receive(:needs_migration?).and_return(false))
+        migrator.run
+        expect(pass_lock).not_to(have_received(:acquire!))
+      end
+
+      it 'takes the lock before migrating a context with pending work' do
+        expect(pass_lock).to(receive(:acquire!).ordered)
+        expect(mock_migration_context).to(receive(:migrate).ordered.and_return([]))
+        allow(mock_migration_context).to(receive(:migrate).and_return([]))
+        migrator.run
+      end
+
+      it 'checks tenants for pending work even when the primary is up to date' do
+        allow(mock_migration_context).to(receive(:needs_migration?).and_return(false, true, false))
+        migrator.run
+        expect(pass_lock).to(have_received(:acquire!).once)
+      end
+
+      it 'fails a pending tenant without migrating it when another pass holds the lock' do
+        allow(mock_migration_context).to(receive(:needs_migration?).and_return(false, true, false))
+        allow(pass_lock).to(receive(:acquire!).and_raise(contended))
+        result = migrator.run
+
+        expect(result.failed.map(&:tenant)).to(eq(['acme']))
+        expect(result.failed.first.error).to(be_a(ActiveRecord::ConcurrentMigrationError))
+        expect(result.skipped.map(&:tenant)).to(eq(%w[public beta]))
+        expect(mock_migration_context).not_to(have_received(:migrate))
+      end
+
+      it 'fails the primary and stops when another pass holds the lock' do
+        allow(pass_lock).to(receive(:acquire!).and_raise(contended))
+        result = migrator.run
+
+        expect(result.results.map(&:tenant)).to(eq(['public']))
+        expect(result.failed.first.error).to(be_a(ActiveRecord::ConcurrentMigrationError))
+        expect(mock_migration_context).not_to(have_received(:migrate))
+      end
+
+      it 'releases the lock at the end of the pass' do
+        migrator.run
+        expect(pass_lock).to(have_received(:release))
+      end
+
+      it 'releases the lock when the pass raises' do
+        Apartment.configure do |c|
+          c.tenant_strategy = :schema
+          c.tenants_provider = -> { raise('provider down') }
+          c.default_tenant = 'public'
+        end
+        expect { migrator.run }.to(raise_error('provider down'))
+        expect(pass_lock).to(have_received(:release))
       end
     end
   end
@@ -499,6 +568,13 @@ RSpec.describe(Apartment::Migrator) do
       allow(mock_migration_context).to(receive_messages(needs_migration?: true, migrate: []))
       allow(Apartment::Instrumentation).to(receive(:instrument))
       allow(Apartment::Tenant).to(receive(:switch)) { |_tenant, &block| block.call }
+    end
+
+    it 'takes the pass lock before migrating and releases it afterwards' do
+      expect(pass_lock).to(receive(:acquire!).ordered)
+      expect(mock_migration_context).to(receive(:migrate).ordered.and_return([]))
+      expect(pass_lock).to(receive(:release).ordered)
+      migrator.migrate_one('acme')
     end
 
     it 'returns a single Result for the given tenant' do

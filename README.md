@@ -390,7 +390,13 @@ For applications with many schemas:
 config.parallel_migration_threads = 4    # 0 = sequential (default)
 ```
 
-Platform notes: parallel migrations use threads. On macOS, libpq has known fork-safety issues, so threads are preferred over processes. Parallel migrations disable PostgreSQL advisory locks; ensure your migrations are safe to run concurrently.
+Platform notes: parallel migrations use threads. On macOS, libpq has known fork-safety issues, so threads are preferred over processes. Rails' own migration lock is database-wide and would serialize the threads, so tenant connections run with it off; ensure your migrations are safe to run concurrently across tenants. Two processes still cannot migrate at once; see the next section.
+
+### Concurrent migration runs
+
+Apartment runs one migration pass at a time per primary database. A pass that finds pending migrations, in the primary or any tenant, takes an advisory lock on the primary database before it migrates anything. Another process that reaches pending work while the lock is held fails with `ActiveRecord::ConcurrentMigrationError` and migrates nothing, as `db:migrate` does when another process holds Rails' lock. A pass that finds nothing pending takes no lock, so processes booting together with nothing to migrate do not contend.
+
+The lock is a safety net, not a deployment plan: run tenant migrations from one process, in a release step. It covers Apartment's own passes (`apartment:migrate` and the hooked tasks above) against one primary database. It does not cover SQLite, which has no advisory locks; configurations with `advisory_locks: false`, which transaction-mode poolers need; or DDL run by anything other than Apartment.
 
 ## Known Limitations
 

@@ -38,11 +38,17 @@ Process-based parallelism (`fork`) is dropped from the design:
 Rails' advisory lock for migrations uses a single database-scoped lock ID. Per-schema advisory locks (incorporating `current_schema` into the lock ID) were proposed in [rails/rails#43500](https://github.com/rails/rails/pull/43500) but rejected by Rails core. The reasons apply to Apartment:
 
 1. **Incomplete guarantee.** Advisory locks scoped to a schema don't protect against cross-schema DDL. A migration that references `public.shared_table` is not covered by a lock on `acme`. The lock's scope doesn't match the operation's scope (matthewd, Rails core).
-2. **Operational concern, not a locking concern.** Duplicate Migrator invocations are prevented by deploy pipeline serialization (e.g., CodePipeline), not by in-process locks.
+2. **Operational concern, not a locking concern.** Duplicate Migrator invocations are prevented by deploy pipeline serialization (e.g., CodePipeline), not by in-process locks. *(Revised for the pass as a whole; see "One pass at a time" below. It still holds for per-schema locks.)*
 3. **Recoverable failure mode.** If two processes do race, `PG::UniqueViolation` on DDL is a clear error, not silent data corruption.
 4. **False confidence.** Users who see "advisory lock acquired" may assume full isolation, when they don't have it.
 
-The v4 Migrator disables advisory locks during parallel migration and documents the operational requirement: only one Migrator should run at a time per database. The `schema_migrations` table serves as the last-resort idempotency check.
+The v4 Migrator disables Rails' advisory lock on tenant connections, since it is database-wide and would serialize parallel tenant migration, and per-schema locks stay rejected for the reasons above.
+
+**One pass at a time.** Reason 2 assumed a deploy pipeline serializes Migrator runs. Rails 8.1's generated `bin/docker-entrypoint` runs `db:prepare` on every container boot, so several processes reaching the tenant pass at once is a framework default rather than an operator mistake. The Migrator therefore takes one lock per primary database around the pass (`Apartment::MigrationLock`), the way Rails' `Migrator#with_advisory_lock` guards the primary: a non-blocking try that raises `ActiveRecord::ConcurrentMigrationError` on contention, under its own lock id so it never contends with Rails' lock on the primary.
+
+The lock is taken lazily, by the first context (primary or tenant) that has pending work or a version target, so a pass that finds nothing pending never takes it. An eager lock would fail every concurrent boot of a deploy with nothing to migrate. It lives on its own connection, built from the primary's config before any tenant switch, because the first context with work can be on any Migrator thread and a pooled connection belongs to the thread that checked it out. Under database-per-tenant the lock is still the primary's: every pass touches the primary first, so that is the database the passes share.
+
+Its scope is cooperating Apartment Migrator runs against one primary database. It answers reason 1 only within that scope: it does nothing about DDL from other writers. It is absent where advisory locks are (SQLite, `advisory_locks: false` for transaction-mode poolers), so reason 4's warning still applies. One migration process per database remains the deployment recommendation, and the `schema_migrations` table remains the last-resort idempotency check.
 
 See: [rails-on-services/apartment#298](https://github.com/rails-on-services/apartment/issues/298), [rails/rails#43500](https://github.com/rails/rails/pull/43500#issuecomment-2447817077)
 
@@ -70,10 +76,12 @@ Migrator#run
   │     Uses AR::Base.connection_pool directly (default connection)
   │     Checks for pending migrations; skips if up-to-date
   │     Aborts entire run on failure (tenants are never touched)
+  │     Takes the pass lock first when it has work (see "One pass at a time")
   ├── Phase 2: Migrate tenants (parallel or sequential)
   │     ├── Resolve tenants from tenants_provider
   │     ├── For each tenant:
   │     │     ├── Tenant.switch(tenant) — ConnectionHandling patch routes AR::Base to tenant's pool
+  │     │     ├── Skip if up to date; otherwise take the pass lock (once per run)
   │     │     ├── Disable advisory locks on leased connection
   │     │     ├── AR::Base.connection_pool.migration_context.migrate
   │     │     ├── Record Result (success/failure + timing)

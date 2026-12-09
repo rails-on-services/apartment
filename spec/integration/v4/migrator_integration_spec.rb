@@ -142,6 +142,49 @@ RSpec.describe('v4 Migrator integration', :integration) do
     end
   end
 
+  # A second MigrationLock on its own connection is, to the database, another process.
+  describe 'pass lock across processes',
+           skip: (V4IntegrationHelper.sqlite? ? 'SQLite has no advisory locks' : false) do
+    let(:other_process) { Apartment::MigrationLock.new(ActiveRecord::Base.connection_db_config) }
+
+    after { other_process.release }
+
+    def widgets_table_in?(tenant)
+      Apartment::Tenant.switch(tenant) { ActiveRecord::Base.connection.table_exists?(:migrator_test_widgets) }
+    end
+
+    it 'fails every pending tenant and migrates none while another process holds the lock' do
+      ActiveRecord::Base.connection_pool.migration_context.migrate
+      other_process.acquire!
+
+      run = Apartment::Migrator.new(threads: 2).run
+
+      expect(run.failed.map(&:tenant)).to(match_array(test_tenants))
+      expect(run.failed.map { _1.error.class }.uniq).to(eq([ActiveRecord::ConcurrentMigrationError]))
+      expect(test_tenants.map { widgets_table_in?(_1) }).to(all(be(false)))
+    end
+
+    it 'runs a pass with nothing pending while another process holds the lock' do
+      expect(Apartment::Migrator.new(threads: 0).run).to(be_success)
+      other_process.acquire!
+
+      run = Apartment::Migrator.new(threads: 2).run
+
+      expect(run).to(be_success)
+      expect(run.results.map(&:status)).to(all(eq(:skipped)))
+    end
+
+    it "migrates the primary under the pass lock without contending with Rails' own lock, then releases it" do
+      # A version target sends the primary through Rails' migrate, which takes Rails' own
+      # lock even with nothing pending, whatever state earlier specs left the primary in.
+      run = Apartment::Migrator.new(threads: 2, version: 20_240_101_000_001).run
+
+      expect(run).to(be_success)
+      expect(run.succeeded.map(&:tenant)).to(include(Apartment.config.default_tenant, *test_tenants))
+      expect { other_process.acquire! }.not_to(raise_error)
+    end
+  end
+
   describe 'idempotency' do
     it 'returns all :skipped results on a second run' do
       first_run = Apartment::Migrator.new(threads: 0).run

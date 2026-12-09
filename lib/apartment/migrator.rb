@@ -3,6 +3,7 @@
 require 'concurrent'
 require_relative 'instrumentation'
 require_relative 'errors'
+require_relative 'migration_lock'
 
 module Apartment
   class Migrator # rubocop:disable Metrics/ClassLength
@@ -56,6 +57,7 @@ module Apartment
 
     def run # rubocop:disable Metrics/MethodLength
       start = monotonic_now
+      @pass_lock = new_pass_lock
 
       primary_result = with_migration_role { migrate_primary }
 
@@ -82,14 +84,17 @@ module Apartment
         threads: @threads
       )
     ensure
+      @pass_lock&.release
       evict_migration_pools
     end
 
     # Migrate a single named tenant. Returns a Result.
     # Evicts migration-role pools in ensure regardless of outcome.
     def migrate_one(tenant)
+      @pass_lock = new_pass_lock
       migrate_tenant(tenant)
     ensure
+      @pass_lock&.release
       evict_migration_pools
     end
 
@@ -110,6 +115,7 @@ module Apartment
         )
       end
 
+      @pass_lock&.acquire!
       raw_versions = context.migrate(@version)
       versions = Array(raw_versions).map { _1.respond_to?(:version) ? _1.version : _1 }
 
@@ -166,6 +172,7 @@ module Apartment
             )
           end
 
+          @pass_lock&.acquire!
           with_advisory_locks_disabled do
             raw_versions = context.migrate(@version)
             versions = Array(raw_versions).map { _1.respond_to?(:version) ? _1.version : _1 }
@@ -226,6 +233,11 @@ module Apartment
     end
 
     def with_migration_role(&) = self.class.with_migration_role(&)
+
+    # Read the primary's config before any tenant switch: under database-per-tenant a
+    # switched context reports the tenant's database, and the lock must be one per
+    # primary. Taken only once a context has pending work (see MigrationLock).
+    def new_pass_lock = MigrationLock.new(ActiveRecord::Base.connection_db_config)
 
     def evict_migration_pools
       role = Apartment.config.ddl_role
