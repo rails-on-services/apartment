@@ -152,7 +152,7 @@ The Railtie auto-inserts elevator middleware after `ActionDispatch::Callbacks` (
 
 See the [Elevators](#elevators) section for available options.
 
-### Migrations
+### Migration Settings
 
 `parallel_migration_threads`: number of threads for parallel tenant migration; 0 for sequential (default: 0).
 

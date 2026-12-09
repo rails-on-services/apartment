@@ -388,12 +388,21 @@ if railtie_loaded
         File.write(full_path, content)
       end
 
-      def rake(*tasks)
-        output, status = Open3.capture2e({ 'RAILS_ENV' => 'test' }, RbConfig.ruby, Gem.bin_path('rake', 'rake'), *tasks,
-                                         chdir: app_dir)
+      def run_rake(*tasks, env: {})
+        Open3.capture2e({ 'RAILS_ENV' => 'test' }.merge(env), RbConfig.ruby, Gem.bin_path('rake', 'rake'), *tasks,
+                        chdir: app_dir)
+      end
+
+      def rake(*tasks, env: {})
+        output, status = run_rake(*tasks, env: env)
         raise("rake #{tasks.join(' ')} failed:\n#{output}") unless status.success?
 
         output.lines.map(&:chomp).grep(/ migrated\z/)
+      end
+
+      def write_multi_database_app
+        write_app('primary' => { 'database' => 'db/primary.sqlite3' },
+                  'animals' => { 'database' => 'db/animals.sqlite3', 'migrations_paths' => 'db/animals_migrate' })
       end
 
       it 'migrates the tenants after db:migrate in a single-database app' do
@@ -403,11 +412,28 @@ if railtie_loaded
       end
 
       it 'migrates the tenants after db:migrate:primary, and not after another database' do
-        write_app('primary' => { 'database' => 'db/primary.sqlite3' },
-                  'animals' => { 'database' => 'db/animals.sqlite3', 'migrations_paths' => 'db/animals_migrate' })
+        write_multi_database_app
 
         expect(rake('db:migrate:animals')).to(eq(['animals migrated']))
         expect(rake('db:migrate:primary')).to(eq(['primary migrated', 'tenants migrated']))
+      end
+
+      it 'skips the tenants after db:migrate:primary when APARTMENT_DB_MIGRATE_TENANTS is false' do
+        write_multi_database_app
+
+        expect(rake('db:migrate:primary', env: { 'APARTMENT_DB_MIGRATE_TENANTS' => 'false' }))
+          .to(eq(['primary migrated']))
+      end
+
+      # The parse runs in a prerequisite, after Rails' own db:load_config has loaded
+      # the app and its Apartment.configure, and before the primary's migration.
+      it 'rejects a bad APARTMENT_DB_MIGRATE_TENANTS before db:migrate:primary migrates anything' do
+        write_multi_database_app
+
+        output, status = run_rake('db:migrate:primary', env: { 'APARTMENT_DB_MIGRATE_TENANTS' => 'nope' })
+        expect(status.success?).to(be(false))
+        expect(output).to(include('APARTMENT_DB_MIGRATE_TENANTS must be true, false, 1, or 0, got: "nope"'))
+        expect(output).not_to(include('primary migrated'))
       end
     end
 
