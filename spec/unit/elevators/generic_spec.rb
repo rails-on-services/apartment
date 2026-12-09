@@ -114,6 +114,13 @@ RSpec.describe(Apartment::Elevators::Generic) do
       expect(elevator.call(env)).to(eq([404, {}, ['no ghost']]))
     end
 
+    # One rule for requests and for jobs: the elevator's verdict is Tenant.valid?'s.
+    it 'takes its verdict from Tenant.valid?' do
+      allow(Apartment::Tenant).to(receive(:valid?).with('acme').and_return(false))
+      elevator = described_class.new(app, ->(_req) { 'acme' })
+      expect { elevator.call(env) }.to(raise_error(Apartment::TenantNotFound, /acme/))
+    end
+
     it 'does not validate when the processor returns nil (default tenant)' do
       elevator = described_class.new(app, ->(_req) {})
       expect(elevator.call(env)).to(eq([200, {}, ['ok']]))

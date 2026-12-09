@@ -38,15 +38,13 @@ module Apartment
 
       private
 
-      # Whether `database` resolves to a real tenant. The default tenant is
-      # always valid; an unconfigured Apartment skips validation entirely
-      # (there is no tenant source to validate against).
+      # Whether `database` resolves to a real tenant, by Tenant.valid?, the rule
+      # jobs and rake tasks use too. An unconfigured Apartment skips validation
+      # entirely (there is no tenant source to validate against).
       def tenant_valid?(database)
-        config = Apartment.config
-        return true unless config
-        return true if database.to_s == config.default_tenant.to_s
+        return true unless Apartment.config
 
-        Apartment.tenant_validator.call(database)
+        Apartment::Tenant.valid?(database)
       end
 
       # Switch into +tenant+ and run the app. In v4 the switch is SQL-free, so a
