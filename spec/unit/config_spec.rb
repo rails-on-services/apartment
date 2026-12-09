@@ -698,16 +698,16 @@ RSpec.describe(Apartment::Config) do
     end
   end
 
-  describe 'db_migrate_tenants' do
+  describe 'auto_migrate_tenants' do
     it 'defaults to true' do
-      expect(config.db_migrate_tenants).to(be(true))
+      expect(config.auto_migrate_tenants).to(be(true))
     end
 
     it 'rejects a non-boolean value' do
       config.tenant_strategy = :schema
       config.tenants_provider = -> { [] }
-      config.db_migrate_tenants = 'false'
-      expect { config.validate! }.to(raise_error(Apartment::ConfigurationError, /db_migrate_tenants/))
+      config.auto_migrate_tenants = 'false'
+      expect { config.validate! }.to(raise_error(Apartment::ConfigurationError, /auto_migrate_tenants/))
     end
   end
 

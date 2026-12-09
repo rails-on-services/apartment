@@ -165,29 +165,29 @@ module Apartment # rubocop:disable Metrics/ModuleLength
       @config.excluded_models
     end
 
-    DB_MIGRATE_TENANTS_ENV = 'APARTMENT_DB_MIGRATE_TENANTS'
+    AUTO_MIGRATE_TENANTS_ENV = 'APARTMENT_AUTO_MIGRATE_TENANTS'
 
-    # Whether db:migrate also migrates the tenants: APARTMENT_DB_MIGRATE_TENANTS when it is
-    # set, else config.db_migrate_tenants. The Railtie's hook reads it, and an app's own
+    # Whether db:migrate also migrates the tenants: APARTMENT_AUTO_MIGRATE_TENANTS when it is
+    # set, else config.auto_migrate_tenants. The Railtie's hook reads it, and an app's own
     # hooks can read it to honour the same switch. It answers the setting, not which tasks
     # Apartment hooks, and an explicit apartment:migrate runs whatever it says.
     #
     # Re-reads the variable on every call. Raises ConfigurationError when Apartment is not
     # configured, and on a value the variable cannot hold rather than guessing: false would
     # skip work the operator meant to run, and the config would run work they turned off.
-    def db_migrate_tenants?
-      db_migrate_tenants_setting.first
+    def auto_migrate_tenants?
+      auto_migrate_tenants_setting.first
     end
 
     # @api private
-    # [db_migrate_tenants?, the setting that answered], for the Railtie's skip message.
-    def db_migrate_tenants_setting
+    # [auto_migrate_tenants?, the setting that answered], for the Railtie's skip message.
+    def auto_migrate_tenants_setting
       raise(ConfigurationError, 'Apartment not configured. Call Apartment.configure first.') unless config
 
-      from_env = db_migrate_tenants_from_env
-      return [from_env, "#{DB_MIGRATE_TENANTS_ENV}=#{ENV.fetch(DB_MIGRATE_TENANTS_ENV).strip}"] unless from_env.nil?
+      from_env = auto_migrate_tenants_from_env
+      return [from_env, "#{AUTO_MIGRATE_TENANTS_ENV}=#{ENV.fetch(AUTO_MIGRATE_TENANTS_ENV).strip}"] unless from_env.nil?
 
-      [config.db_migrate_tenants, "config.db_migrate_tenants = #{config.db_migrate_tenants}"]
+      [config.auto_migrate_tenants, "config.auto_migrate_tenants = #{config.auto_migrate_tenants}"]
     end
 
     def process_pinned_model(klass)
@@ -430,15 +430,15 @@ module Apartment # rubocop:disable Metrics/ModuleLength
     end
 
     # nil when unset or blank; true or false from true/false/1/0 in any case; raises otherwise.
-    def db_migrate_tenants_from_env
-      raw = ENV.fetch(DB_MIGRATE_TENANTS_ENV, '').strip
+    def auto_migrate_tenants_from_env
+      raw = ENV.fetch(AUTO_MIGRATE_TENANTS_ENV, '').strip
       return if raw.empty?
 
       case raw.downcase
       when 'true', '1' then true
       when 'false', '0' then false
       else
-        raise(ConfigurationError, "#{DB_MIGRATE_TENANTS_ENV} must be true, false, 1, or 0, got: #{raw.inspect}")
+        raise(ConfigurationError, "#{AUTO_MIGRATE_TENANTS_ENV} must be true, false, 1, or 0, got: #{raw.inspect}")
       end
     end
 

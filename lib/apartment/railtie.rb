@@ -151,9 +151,9 @@ module Apartment
     # ActiveRecord::Base.configurations is still empty here. Reading the YAML
     # makes no DB connection. Class method for testability.
     #
-    # config.db_migrate_tenants = false turns the tenant pass off, and
-    # APARTMENT_DB_MIGRATE_TENANTS overrides the config for one run in either
-    # direction; Apartment.db_migrate_tenants? resolves the two. An explicit
+    # config.auto_migrate_tenants = false turns the tenant pass off, and
+    # APARTMENT_AUTO_MIGRATE_TENANTS overrides the config for one run in either
+    # direction; Apartment.auto_migrate_tenants? resolves the two. An explicit
     # apartment:migrate always runs. The prerequisite asks first, so a value the
     # variable cannot hold raises before the primary database migrates rather
     # than after.
@@ -161,8 +161,8 @@ module Apartment
       task_names = ['db:migrate', primary_migrate_task_name].compact.select { |name| Rake::Task.task_defined?(name) }
       return if task_names.empty?
 
-      check = Rake::Task.define_task('apartment:check_db_migrate_tenants') do
-        Apartment.db_migrate_tenants? if Apartment.config
+      check = Rake::Task.define_task('apartment:check_auto_migrate_tenants') do
+        Apartment.auto_migrate_tenants? if Apartment.config
       end
 
       task_names.each do |task_name|
@@ -173,7 +173,7 @@ module Apartment
     def self.migrate_tenants_after(task_name)
       return unless Apartment.config
 
-      migrate, source = Apartment.db_migrate_tenants_setting
+      migrate, source = Apartment.auto_migrate_tenants_setting
       if migrate
         Rake::Task['apartment:migrate'].invoke if Rake::Task.task_defined?('apartment:migrate')
       else

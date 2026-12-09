@@ -166,7 +166,7 @@ See the [Elevators](#elevators) section for available options.
 
 `check_pending_migrations`: raise `PendingMigrationError` in local environments when a tenant has unapplied migrations (default: true).
 
-`db_migrate_tenants`: run `apartment:migrate` after `db:migrate` (default: true). Set it to false when you migrate tenants as a separate step; see [Migrations](#migrations) for the environment variable that overrides it for one run.
+`auto_migrate_tenants`: run `apartment:migrate` after `db:migrate` and the primary database's `db:migrate:NAME` (default: true). It does not govern an explicit `apartment:migrate`, which always runs, or `Tenant.create`. Set it to false when you migrate tenants as a separate step; see [Migrations](#migrations) for the environment variable that overrides it for one run.
 
 ### Advanced
 
@@ -360,25 +360,25 @@ Rake tasks:
 
 The Railtie hooks `db:migrate`, and the primary database's `db:migrate:NAME` in a multi-database app, so that tenant migrations run after the primary database migrates. The primary is the database named `primary`, or else the first one configured.
 
-To migrate tenants as a separate step instead, turn the hook off with `config.db_migrate_tenants = false`, or for one run with `APARTMENT_DB_MIGRATE_TENANTS`, which overrides the config in either direction:
+To migrate tenants as a separate step instead, turn the hook off with `config.auto_migrate_tenants = false`, or for one run with `APARTMENT_AUTO_MIGRATE_TENANTS`, which overrides the config in either direction:
 
 ```bash
-APARTMENT_DB_MIGRATE_TENANTS=false bin/rails db:migrate   # databases, no tenants
-bin/rails apartment:migrate                              # then the tenants
+APARTMENT_AUTO_MIGRATE_TENANTS=false bin/rails db:migrate   # databases, no tenants
+bin/rails apartment:migrate                                # then the tenants
 ```
 
 The variable accepts `true`, `false`, `1`, or `0` in any case; empty means unset. Any other value raises before the primary database migrates. When the hook is off, the task prints a line saying so and naming which setting turned it off. Neither setting affects an explicit `apartment:migrate`.
 
-An app that adds its own tenant hooks, say after `db:seed`, can follow the same switch with `Apartment.db_migrate_tenants?`. It returns the variable's value when set and the config otherwise, re-reading the variable on every call, and raises `Apartment::ConfigurationError` on a value the variable cannot hold or when Apartment is not configured. It answers the setting only; Apartment still hooks just the migrate tasks above. Ask it in a prerequisite, as Apartment's own hook does, so a bad value raises before your task does any work:
+An app whose own tenant hooks should follow the same switch, say seeding tenants after `db:seed` only when they migrate with the database, can ask `Apartment.auto_migrate_tenants?`. It returns the variable's value when set and the config otherwise, re-reading the variable on every call, and raises `Apartment::ConfigurationError` on a value the variable cannot hold or when Apartment is not configured. It answers the setting only; Apartment still hooks just the migrate tasks above. Ask it in a prerequisite, as Apartment's own hook does, so a bad value raises before your task does any work:
 
 ```ruby
 # lib/tasks/tenant_seed.rake
 task tenant_pass_check: :environment do
-  Apartment.db_migrate_tenants? # raises here, before db:seed runs, on a value it cannot read
+  Apartment.auto_migrate_tenants? # raises here, before db:seed runs, on a value it cannot read
 end
 
 Rake::Task['db:seed'].enhance([:tenant_pass_check]) do
-  Rake::Task['apartment:seed'].invoke if Apartment.db_migrate_tenants?
+  Rake::Task['apartment:seed'].invoke if Apartment.auto_migrate_tenants?
 end
 ```
 

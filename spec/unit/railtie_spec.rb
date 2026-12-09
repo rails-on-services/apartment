@@ -150,7 +150,7 @@ if railtie_loaded
 
     describe '.enhance_migrate_tasks!' do
       let(:migrated) { [] }
-      let(:config) { instance_double(Apartment::Config, db_migrate_tenants: true) }
+      let(:config) { instance_double(Apartment::Config, auto_migrate_tenants: true) }
 
       around do |example|
         original_app = Rake.application
@@ -260,10 +260,10 @@ if railtie_loaded
 
       describe 'opting out' do
         around do |example|
-          original = ENV.fetch('APARTMENT_DB_MIGRATE_TENANTS', nil)
+          original = ENV.fetch('APARTMENT_AUTO_MIGRATE_TENANTS', nil)
           example.run
         ensure
-          ENV['APARTMENT_DB_MIGRATE_TENANTS'] = original
+          ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = original
         end
 
         before do
@@ -272,22 +272,22 @@ if railtie_loaded
         end
 
         def migrate_with(env:, config_value: true)
-          allow(config).to(receive(:db_migrate_tenants).and_return(config_value))
-          ENV['APARTMENT_DB_MIGRATE_TENANTS'] = env
+          allow(config).to(receive(:auto_migrate_tenants).and_return(config_value))
+          ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = env
           Apartment::Railtie.enhance_migrate_tasks!
           Rake::Task['db:migrate'].invoke
         end
 
-        it 'skips the tenants when config.db_migrate_tenants is false, and says where that came from' do
+        it 'skips the tenants when config.auto_migrate_tenants is false, and says where that came from' do
           expect { migrate_with(env: nil, config_value: false) }
-            .to(output(/db:migrate did not migrate tenants \(config\.db_migrate_tenants = false\).*apartment:migrate/)
+            .to(output(/db:migrate did not migrate tenants \(config\.auto_migrate_tenants = false\).*apartment:migrate/)
               .to_stdout)
           expect(migrated).to(eq(['db:migrate']))
         end
 
         it 'lets the environment variable turn the tenant pass off over the config' do
           expect { migrate_with(env: 'false', config_value: true) }
-            .to(output(/\(APARTMENT_DB_MIGRATE_TENANTS=false\)/).to_stdout)
+            .to(output(/\(APARTMENT_AUTO_MIGRATE_TENANTS=false\)/).to_stdout)
           expect(migrated).to(eq(['db:migrate']))
         end
 
@@ -306,19 +306,19 @@ if railtie_loaded
 
         it 'defers to the config when the environment variable is empty' do
           expect { migrate_with(env: '  ', config_value: false) }
-            .to(output(/config\.db_migrate_tenants/).to_stdout)
+            .to(output(/config\.auto_migrate_tenants/).to_stdout)
           expect(migrated).to(eq(['db:migrate']))
         end
 
         # A typo must not let db:migrate migrate the primary and then fail, or silently do what it did not ask
         it 'rejects any other value before db:migrate migrates anything' do
           expect { migrate_with(env: 'no') }
-            .to(raise_error(Apartment::ConfigurationError, /APARTMENT_DB_MIGRATE_TENANTS.*"no"/))
+            .to(raise_error(Apartment::ConfigurationError, /APARTMENT_AUTO_MIGRATE_TENANTS.*"no"/))
           expect(migrated).to(be_empty)
         end
 
         it 'never stops an explicit apartment:migrate' do
-          ENV['APARTMENT_DB_MIGRATE_TENANTS'] = 'false'
+          ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = 'false'
           Apartment::Railtie.enhance_migrate_tasks!
           Rake::Task['apartment:migrate'].invoke
 
@@ -418,21 +418,21 @@ if railtie_loaded
         expect(rake('db:migrate:primary')).to(eq(['primary migrated', 'tenants migrated']))
       end
 
-      it 'skips the tenants after db:migrate:primary when APARTMENT_DB_MIGRATE_TENANTS is false' do
+      it 'skips the tenants after db:migrate:primary when APARTMENT_AUTO_MIGRATE_TENANTS is false' do
         write_multi_database_app
 
-        expect(rake('db:migrate:primary', env: { 'APARTMENT_DB_MIGRATE_TENANTS' => 'false' }))
+        expect(rake('db:migrate:primary', env: { 'APARTMENT_AUTO_MIGRATE_TENANTS' => 'false' }))
           .to(eq(['primary migrated']))
       end
 
       # The parse runs in a prerequisite, after Rails' own db:load_config has loaded
       # the app and its Apartment.configure, and before the primary's migration.
-      it 'rejects a bad APARTMENT_DB_MIGRATE_TENANTS before db:migrate:primary migrates anything' do
+      it 'rejects a bad APARTMENT_AUTO_MIGRATE_TENANTS before db:migrate:primary migrates anything' do
         write_multi_database_app
 
-        output, status = run_rake('db:migrate:primary', env: { 'APARTMENT_DB_MIGRATE_TENANTS' => 'nope' })
+        output, status = run_rake('db:migrate:primary', env: { 'APARTMENT_AUTO_MIGRATE_TENANTS' => 'nope' })
         expect(status.success?).to(be(false))
-        expect(output).to(include('APARTMENT_DB_MIGRATE_TENANTS must be true, false, 1, or 0, got: "nope"'))
+        expect(output).to(include('APARTMENT_AUTO_MIGRATE_TENANTS must be true, false, 1, or 0, got: "nope"'))
         expect(output).not_to(include('primary migrated'))
       end
     end
