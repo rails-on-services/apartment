@@ -260,6 +260,8 @@ On PostgreSQL schema-per-tenant, a pinned model's table name is qualified with t
 
 Rails generates invalid SQL for a few query shapes on a schema-qualified table name, such as an alias or `from(subquery, Account.table_name)`, and raises `PG::SyntaxError` ([rails/rails#59736](https://github.com/rails/rails/issues/59736), open). Pinned models on the default path have always met these; with the flag they now do too.
 
+An implicit `has_and_belongs_to_many` between a pinned model and a tenant model derives its join table from both table names, so the qualified name gives `public.accounts_tags`, the default tenant's table, rather than the tenant's `accounts_tags`. Use `has_many :through`, as the README recommends for pinned models, or name the table with `join_table:`. The default path has always derived it this way; with the flag it now does too.
+
 SQL that names the table without going through the model is not covered. A tenant connection resolves a bare `accounts` through the tenant's `search_path`, and with `schema_load_strategy: :schema_rb` (or `:sql`) every tenant schema has its own copy of every table in the schema file, pinned ones included, empty and ahead of the default tenant. A raw query, a string `joins`, or a database view created in a tenant schema then reads the empty copy and returns no rows, with nothing raised. Name the default tenant's table explicitly when building SQL, and quote the schema and the table separately, so a schema such as `shared-data` or a mixed-case name still works:
 
 ```ruby

@@ -88,9 +88,11 @@ RSpec.describe('v4 separate pinned pool on PostgreSQL schemas', :integration,
     end
   end
 
+  # Owned by the model itself: any pool other than the tenant's would pass a
+  # comparison with SeparatePost's, including the app's default pool.
   it 'still queries the pinned model through its own pool' do
+    expect(SeparateAccount.connection_specification_name).to(eq('SeparateAccount'))
     Apartment::Tenant.switch(tenant) do
-      expect(SeparateAccount.connection_pool).not_to(equal(SeparatePost.connection_pool))
       expect(SeparateAccount.pluck(:name)).to(eq(['default_row']))
     end
   end
@@ -106,5 +108,47 @@ RSpec.describe('v4 separate pinned pool on PostgreSQL schemas', :integration,
 
     expect(SeparateAccount.where(name: 'kept').count).to(eq(1))
     Apartment::Tenant.switch(tenant) { expect(SeparatePost.count).to(eq(1)) }
+  end
+
+  # An abstract pinned base reaches its descendants through table_name_prefix
+  # rather than assignment, and the flag also gives it a pool of its own, so this
+  # takes both paths at once.
+  context 'with an abstract pinned base' do
+    before do
+      default = ActiveRecord::Base.connection
+      default.create_table(:catalog_accounts, force: true) { |t| t.string(:name) }
+      catalog_id = default.select_value("INSERT INTO catalog_accounts (name) VALUES ('default_row') RETURNING id")
+      Apartment::Tenant.switch(tenant) do
+        connection = ActiveRecord::Base.connection
+        connection.create_table(:catalog_accounts, force: true) { |t| t.string(:name) }
+        connection.create_table(:catalog_posts, force: true) { |t| t.bigint(:catalog_account_id) }
+        connection.execute("INSERT INTO catalog_posts (catalog_account_id) VALUES (#{Integer(catalog_id)})")
+      end
+
+      stub_const('CatalogRecord', Class.new(ApplicationRecord) do
+        self.abstract_class = true
+        include Apartment::Model
+      end)
+      stub_const('CatalogAccount', Class.new(CatalogRecord))
+      stub_const('CatalogPost', Class.new(ApplicationRecord) { belongs_to :catalog_account })
+      CatalogRecord.pin_tenant
+      Apartment.process_pinned_model(CatalogRecord)
+    end
+
+    after { ActiveRecord::Base.connection.drop_table(:catalog_accounts, if_exists: true) }
+
+    it "qualifies the descendant, so a tenant model joins to the default tenant's table" do
+      expect(CatalogAccount.table_name).to(eq("#{default_schema}.catalog_accounts"))
+      Apartment::Tenant.switch(tenant) do
+        expect(CatalogPost.joins(:catalog_account).pluck('catalog_accounts.name')).to(eq(['default_row']))
+      end
+    end
+
+    it "queries the descendant through its base's own pool" do
+      expect(CatalogAccount.connection_specification_name).to(eq('CatalogRecord'))
+      Apartment::Tenant.switch(tenant) do
+        expect(CatalogAccount.pluck(:name)).to(eq(['default_row']))
+      end
+    end
   end
 end
