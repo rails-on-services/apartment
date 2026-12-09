@@ -77,6 +77,42 @@ RSpec.describe('v4 separate pinned pool under a base that connects_to another da
       expect(OtherSetting.connection_specification_name).to(eq('OtherSetting'))
       expect(writing_pool_for(OtherSetting).db_config.database).to(eq(other_config['database']))
     end
+
+    it "writes to the base's database from inside a tenant" do
+      Apartment::Tenant.switch(tenant) { OtherSetting.create!(label: 'written') }
+
+      expect(OtherRecord.connection.select_values('SELECT label FROM other_settings ORDER BY id'))
+        .to(eq(%w[other_row written]))
+      expect(ActiveRecord::Base.connection.select_values('SELECT label FROM other_settings')).to(eq(['primary_row']))
+    end
+  end
+
+  # A base with no writing connection on the default shard (reading only here; a
+  # connects_to shards: map with no default: is the other shape) leaves nothing to
+  # inherit for writes, so they go to the primary as they always did. Said at boot.
+  context 'when the base has no writing connection on the default shard' do
+    before do
+      stub_const('ReplicaRecord', Class.new(ActiveRecord::Base) { self.abstract_class = true })
+      ActiveRecord::Base.connected_to(role: ActiveRecord.reading_role) { ReplicaRecord.establish_connection(other_config) }
+      stub_const('ReplicaSetting', Class.new(ReplicaRecord) do
+        self.table_name = 'other_settings'
+        include Apartment::Model
+      end)
+    end
+
+    after do
+      roles = [ActiveRecord.writing_role, ActiveRecord.reading_role]
+      %w[ReplicaRecord ReplicaSetting].product(roles).each do |name, role|
+        ActiveRecord::Base.connection_handler.remove_connection_pool(name, role: role)
+      end
+    end
+
+    it 'warns that pinned writes go to the primary' do
+      expect do
+        ReplicaSetting.pin_tenant
+        Apartment.process_pinned_model(ReplicaSetting)
+      end.to(output(/ReplicaSetting is pinned under ReplicaRecord, which has no writing connection/).to_stderr)
+    end
   end
 
   context 'when the base itself is pinned' do

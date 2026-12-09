@@ -781,7 +781,8 @@ module Apartment
       # that connects_to another database. Building it from the base config
       # regardless sent such a model's writes to the primary, the shape the README
       # recommends pinning. ApplicationRecord's own connects_to registers under
-      # ActiveRecord::Base, so the common shape keeps the base config.
+      # ActiveRecord::Base, so the common shape keeps the base config. See
+      # pinned_writing_config for an owner with no writing pool to inherit.
       #
       # The writing pool goes through klass.establish_connection, which also
       # makes the model its own connection owner, and is registered under the
@@ -793,9 +794,7 @@ module Apartment
         owner = klass.connection_specification_name
         inherited = inherited_role_pools(owner, writing_role)
 
-        writing_pool = inherited.delete(writing_role)
-        own_database = writing_pool && owner != ActiveRecord::Base.name
-        writing_config = own_database ? pinned_db_config(writing_pool.db_config) : pinned_model_config
+        writing_config = pinned_writing_config(klass, owner, inherited.delete(writing_role))
         ActiveRecord::Base.connected_to(role: writing_role) { klass.establish_connection(writing_config) }
 
         inherited.compact.each do |role, pool|
@@ -803,6 +802,22 @@ module Apartment
             pinned_db_config(pool.db_config), owner_name: klass, role: role, shard: ActiveRecord::Base.default_shard
           )
         end
+      end
+
+      # The adapter's base config when +owner+ is ActiveRecord::Base, else the
+      # config of +owner+'s writing pool. An owner with no writing pool on the
+      # default shard (connects_to with only a reading role, or shards: with no
+      # default:) leaves nothing to inherit, so the model keeps the base config, as
+      # before this was inherited, and the warning says so: unpinned, Rails would
+      # route that model elsewhere or raise.
+      def pinned_writing_config(klass, owner, writing_pool)
+        return pinned_model_config if owner == ActiveRecord::Base.name
+        return pinned_db_config(writing_pool.db_config) if writing_pool
+
+        warn("[Apartment] #{klass.name} is pinned under #{owner}, which has no writing connection on the " \
+             "default shard, so its writes go to the primary database. Give #{owner} a writing connection " \
+             'on the default shard if they belong elsewhere.')
+        pinned_model_config
       end
 
       # The pool +owner+ (a connection_specification_name) has for the writing role
