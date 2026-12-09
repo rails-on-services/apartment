@@ -98,6 +98,20 @@ RSpec.describe('Tenant create with the pending-migration check enabled', :integr
     end.to(raise_error(Apartment::PendingMigrationError))
   end
 
+  # A quoted CREATE SCHEMA keeps the capitals, as create_tenant does. The existence
+  # probe has to match the name exactly, or this live schema reads as missing and its
+  # pending migrations go unreported.
+  it 'reports pending migrations for a live schema whose name has capitals' do
+    ActiveRecord::Base.connection.execute('CREATE SCHEMA "Pending_Check_Mixed"')
+    created_tenants << 'Pending_Check_Mixed'
+
+    expect do
+      Apartment::Tenant.switch('Pending_Check_Mixed') do
+        ActiveRecord::Base.connection.select_value('SELECT 1')
+      end
+    end.to(raise_error(Apartment::PendingMigrationError))
+  end
+
   # The pool create leaves behind was built under suppression, so it escapes the
   # check for as long as it stays cached. That is deliberate: the check is a
   # development convenience, and a tenant this process created moments ago is the

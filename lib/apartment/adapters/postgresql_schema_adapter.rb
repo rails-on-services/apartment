@@ -89,16 +89,21 @@ module Apartment
       # Authoritative existence check, run on the DEFAULT connection: the
       # elevator's switch ensure-block has already restored Current.tenant before
       # the fail-safe rescue runs, so ActiveRecord::Base.connection targets the
-      # default pool rather than the gone tenant. to_regnamespace returns NULL for
-      # a missing schema. If the probe itself errors (e.g. the database is down),
-      # we cannot prove the schema is gone — report it as existing so the original
-      # error re-raises instead of masking infrastructure failure as a 404.
-      # The pending-migration check passes the new pool's own connection instead
-      # (see ConnectionHandling#check_pending_migrations?); to_regnamespace
-      # answers the same on any connection to the database.
+      # default pool rather than the gone tenant. If the probe itself errors (e.g.
+      # the database is down), we cannot prove the schema is gone — report it as
+      # existing so the original error re-raises instead of masking infrastructure
+      # failure as a 404. The pending-migration check passes the new pool's own
+      # connection instead (see ConnectionHandling#check_pending_migrations?); the
+      # catalog answers the same on any connection to the database.
+      #
+      # Matched by exact name in pg_namespace, not with to_regnamespace: that
+      # parses its argument as an identifier, so 'Acme' folds to acme, while
+      # create_tenant quotes the name and the schema keeps its capitals. A live
+      # mixed-case tenant then read as gone, and every query error in its requests
+      # became a 404.
       def tenant_container_exists?(tenant, connection: nil)
         conn = connection || ActiveRecord::Base.connection
-        conn.select_value("SELECT to_regnamespace(#{conn.quote(tenant)}) IS NOT NULL")
+        conn.select_value("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = #{conn.quote(tenant)})")
       rescue StandardError
         true
       end

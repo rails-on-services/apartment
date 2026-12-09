@@ -179,7 +179,10 @@ and the failure during that one request is a 404, not a 500. Mechanics:
   classes the adapter declares via `failsafe_error_classes`. On such an error it
   asks `adapter.tenant_container_gone?(error, name)`, which pairs a cheap
   error-shape check with an **authoritative existence probe** (for PG schemas,
-  `to_regnamespace` on the default connection). Only a *confirmed*-missing
+  an exact-name lookup in `pg_namespace` on the default connection; exact
+  because `create` quotes the name, so a schema keeps its capitals, and
+  `to_regnamespace` folded an unquoted `Acme` to `acme` and read a live tenant
+  as gone). Only a *confirmed*-missing
   container converts to a 404 and evicts; anything else — a missing table in a
   live tenant, a connection failure — re-raises unchanged. A confirmed drop also
   calls `TenantValidator#evict`, so subsequent requests on that process 404
@@ -193,7 +196,7 @@ and the failure during that one request is a 404, not a 500. Mechanics:
   database-per-tenant engines key on `ActiveRecord::NoDatabaseError` (unambiguous
   — connecting to a dropped database fails outright), confirmed by a
   `pg_database` / `information_schema.schemata` probe; the schema strategy keys on
-  the ambiguous `42P01` and leans entirely on the `to_regnamespace` probe. The
+  the ambiguous `42P01` and leans entirely on the `pg_namespace` probe. The
   fail-safe never converts an error it cannot positively classify, and degrades
   to a plain switch when the adapter cannot be resolved.
 

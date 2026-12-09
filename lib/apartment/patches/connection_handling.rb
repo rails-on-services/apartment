@@ -187,13 +187,19 @@ module Apartment
       # probe, a tenant dropped by another process raised PendingMigrationError in
       # development and test, which the elevator's fail-safe cannot classify (no
       # cause), so it answered 500 where production answers 404. Skipping the raise
-      # lets the first query fail as it does in production. Only PostgreSQL schemas
-      # reach the probe with a gone container: database-per-tenant fails to connect
-      # first. Probed over the new pool's own connection: ActiveRecord::Base.connection
+      # lets the first query fail as it does in production. PostgreSQL schemas are
+      # the case this covers: database-per-tenant fails to connect before the
+      # check, and SQLite creates a missing tenant's file on connect, so by then the
+      # base probe's "exists" is true and the empty file is still reported as
+      # pending. Probed over the new pool's own connection: ActiveRecord::Base.connection
       # would re-enter the pool being built and raise ThreadError on PoolManager's
       # lock, which the probe's own rescue reports as "exists", silently restoring
       # the old error. Probed only on the rare positive answer, so a migrated
-      # tenant pays nothing extra.
+      # tenant pays nothing extra. A pool that passes because its container is
+      # missing stays cached, like the one create warms: if the container later
+      # appears outside Apartment.create, unmigrated, that warm pool is not
+      # re-checked. Accepted for the same reason; the check is a development
+      # convenience, and the next cold pool is checked.
       def check_pending_migrations?(pool, tenant)
         return false unless Apartment.config.check_pending_migrations
         return false unless defined?(Rails) && Rails.env.local?
