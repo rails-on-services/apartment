@@ -174,11 +174,20 @@ module Apartment
       return unless Apartment.config
 
       migrate, source = Apartment.auto_migrate_tenants_setting
-      if migrate
-        Rake::Task['apartment:migrate'].invoke if Rake::Task.task_defined?('apartment:migrate')
-      else
+      unless migrate
         puts("[Apartment] #{task_name} did not migrate tenants (#{source}). Run apartment:migrate to migrate them.")
+        return
       end
+
+      # VERSION=0 has just reverted the primary. Passing 0 on would revert the tenants through
+      # tenants_provider, which usually reads a table that revert dropped; reading it as latest, as
+      # this hook once did, migrated the primary straight back up.
+      if ActiveRecord::Tasks::DatabaseTasks.target_version&.zero?
+        puts("[Apartment] #{task_name} did not migrate tenants (VERSION=0); they keep their current version.")
+        return
+      end
+
+      Rake::Task['apartment:migrate'].invoke if Rake::Task.task_defined?('apartment:migrate')
     end
 
     def self.primary_migrate_task_name

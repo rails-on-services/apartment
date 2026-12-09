@@ -325,6 +325,37 @@ if railtie_loaded
           expect(migrated).to(eq([:tenants]))
         end
       end
+
+      describe 'VERSION' do
+        around do |example|
+          original = ENV.fetch('VERSION', nil)
+          example.run
+        ensure
+          ENV['VERSION'] = original
+        end
+
+        before do
+          stub_databases('db_master')
+          define_migrate_tasks('db:migrate')
+          Apartment::Railtie.enhance_migrate_tasks!
+        end
+
+        # Rails has just reverted the primary to zero; migrating the tenants would migrate it straight back up
+        it 'skips the tenants after VERSION=0, and says so' do
+          ENV['VERSION'] = '0'
+          expect { Rake::Task['db:migrate'].invoke }
+            .to(output(/db:migrate did not migrate tenants \(VERSION=0\)/).to_stdout)
+          expect(migrated).to(eq(['db:migrate']))
+        end
+
+        ['', '20260101000000'].each do |version|
+          it "migrates the tenants after VERSION=#{version.inspect}" do
+            ENV['VERSION'] = version
+            Rake::Task['db:migrate'].invoke
+            expect(migrated).to(eq(['db:migrate', :tenants]))
+          end
+        end
+      end
     end
 
     # The examples above call enhance_migrate_tasks! on hand-made tasks. These load a real Rails
@@ -434,6 +465,16 @@ if railtie_loaded
         expect(status.success?).to(be(false))
         expect(output).to(include('APARTMENT_AUTO_MIGRATE_TENANTS must be true, false, 1, or 0, got: "nope"'))
         expect(output).not_to(include('primary migrated'))
+      end
+
+      it 'leaves the tenants alone after db:migrate VERSION=0' do
+        write_app('db_master' => { 'database' => 'db/master.sqlite3' })
+        rake('db:migrate')
+
+        output, status = run_rake('db:migrate', env: { 'VERSION' => '0' })
+        expect(status.success?).to(be(true))
+        expect(output).to(include('db:migrate did not migrate tenants (VERSION=0)'))
+        expect(output).not_to(include('tenants migrated'))
       end
     end
 
