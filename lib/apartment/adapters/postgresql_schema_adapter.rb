@@ -18,6 +18,16 @@ module Apartment
         !Apartment.config.force_separate_pinned_pool
       end
 
+      # Qualified on both pinned paths. Every tenant schema shares the default
+      # schema's catalog, so a qualified name reaches the default tenant's table
+      # from a tenant connection, which is where a tenant model's join to a
+      # pinned model runs. With force_separate_pinned_pool a bare name resolved
+      # there to the tenant's (usually empty) copy of the table, with nothing
+      # raised (#525). The pinned model's own pool reads the qualified name too.
+      def qualify_pinned_tables?
+        true
+      end
+
       # Pinned tables live in the default tenant's schema; every tenant
       # connection can reach them by schema-qualifying the name.
       def pinned_table_qualifier

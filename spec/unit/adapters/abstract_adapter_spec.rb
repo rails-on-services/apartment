@@ -360,6 +360,13 @@ RSpec.describe(Apartment::Adapters::AbstractAdapter, :isolate_pinned_models) do
     end
   end
 
+  describe '#qualify_pinned_tables?' do
+    it 'follows shared_pinned_connection? by default' do
+      allow(adapter).to(receive(:shared_pinned_connection?).and_return(false, true))
+      expect([adapter.qualify_pinned_tables?, adapter.qualify_pinned_tables?]).to(eq([false, true]))
+    end
+  end
+
   describe '#pinned_table_qualifier' do
     it 'raises NotImplementedError on the abstract class' do
       expect { adapter.pinned_table_qualifier }.to(
@@ -676,6 +683,24 @@ RSpec.describe(Apartment::Adapters::AbstractAdapter, :isolate_pinned_models) do
 
         expect(adapter).not_to(receive(:qualify_pinned_table_name))
         adapter.process_pinned_models
+      end
+
+      # PostgreSQL schemas with force_separate_pinned_pool: the model keeps its
+      # own pool and gets the qualified name as well (#525).
+      it 'also qualifies the name when the adapter qualifies pinned tables' do
+        model_class = Class.new(ActiveRecord::Base) do
+          include Apartment::Model
+        end
+        stub_const('SeparateQualifiedPinned', model_class)
+        allow(model_class).to(receive(:establish_connection))
+        allow(adapter).to(receive(:qualify_pinned_tables?).and_return(true))
+        allow(adapter).to(receive(:qualify_pinned_table_name))
+
+        SeparateQualifiedPinned.pin_tenant
+        adapter.process_pinned_models
+
+        expect(model_class).to(have_received(:establish_connection))
+        expect(adapter).to(have_received(:qualify_pinned_table_name).with(model_class))
       end
     end
 

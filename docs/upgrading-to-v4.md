@@ -256,9 +256,13 @@ Key config options for pool tuning:
 
 ### Raw SQL that names a pinned table
 
-On PostgreSQL schema-per-tenant with `force_separate_pinned_pool`, a pinned model keeps its **unqualified** table name, `accounts` rather than `public.accounts`. The model is unaffected: its own pool's `search_path` is the default tenant. SQL that names the table without going through the model is not. A tenant connection resolves `accounts` through the tenant's `search_path`, and with `schema_load_strategy: :schema_rb` (or `:sql`) every tenant schema has its own copy of every table in the schema file, pinned ones included, empty and ahead of the default tenant. A raw query, a string `joins`, an association `joins` from a tenant model (`Post.joins(:account)`), or a database view created in a tenant schema then reads the empty copy and returns no rows, with nothing raised; `Post.first.account` still finds the row, because it queries through the pinned model's own pool.
+On PostgreSQL schema-per-tenant, a pinned model's table name is qualified with the default tenant's schema, `public.accounts` rather than `accounts`, with or without `force_separate_pinned_pool`, as v3's `excluded_models` did. SQL that Active Record builds from the name reaches the default tenant's table, including an association join from a tenant model (`Post.joins(:account)`) and a subquery. Through 4.0.0.alpha15 the flag left the name bare, so those joins read the tenant's copy of the table and returned no rows, with nothing raised.
 
-v3's `excluded_models` set the table name to `public.accounts`, so SQL written against v3, or built from `Account.table_name`, could use the bare name. Name the default tenant's table explicitly when building SQL, in a way that holds with the flag on or off, and quote the schema and the table separately, so a schema such as `shared-data` or a mixed-case name still works:
+Rails generates invalid SQL for a few query shapes on a schema-qualified table name, such as an alias or `from(subquery, Account.table_name)`, and raises `PG::SyntaxError` ([rails/rails#59736](https://github.com/rails/rails/issues/59736), open). Pinned models on the default path have always met these; with the flag they now do too.
+
+An implicit `has_and_belongs_to_many` between a pinned model and a tenant model derives its join table from both table names, so the qualified name gives `public.accounts_tags`, the default tenant's table, rather than the tenant's `accounts_tags`. Use `has_many :through`, as the README recommends for pinned models, or name the table with `join_table:`. The default path has always derived it this way; with the flag it now does too.
+
+SQL that names the table without going through the model is not covered. A tenant connection resolves a bare `accounts` through the tenant's `search_path`, and with `schema_load_strategy: :schema_rb` (or `:sql`) every tenant schema has its own copy of every table in the schema file, pinned ones included, empty and ahead of the default tenant. A raw query, a string `joins`, or a database view created in a tenant schema then reads the empty copy and returns no rows, with nothing raised. Name the default tenant's table explicitly when building SQL, and quote the schema and the table separately, so a schema such as `shared-data` or a mixed-case name still works:
 
 ```ruby
 connection = Account.connection
@@ -268,7 +272,7 @@ accounts_table = [Apartment::Tenant.default_tenant, Account.table_name.split('.'
 # => "public"."accounts"
 ```
 
-Or use the pinned model's own queries (`Account.where(...)`, `post.account`) rather than a join from a tenant model. Without `force_separate_pinned_pool` the table name is qualified, as in v3.
+Or use the pinned model's own queries (`Account.where(...)`, `post.account`) rather than SQL that names the table.
 
 ## Migration Steps
 

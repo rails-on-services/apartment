@@ -26,7 +26,9 @@ Two new methods on `AbstractAdapter`:
 
 **`shared_pinned_connection?`** — single decision point combining engine capability and config override. Returns `false` by default (safe fallback). PG schema adapter and MySQL adapters override to return `true` unless `Apartment.config.force_separate_pinned_pool` is set. Consumers (`process_pinned_model`, `ConnectionHandling`) call this one method; no scattered `&&` checks.
 
-**`pinned_table_qualifier`** — abstract; required when `shared_pinned_connection?` returns `true`. Returns the namespace that reaches the default tenant's tables from any tenant connection: `default_tenant` for PG schema (e.g. `"public"`), `base_config['database']` for MySQL (e.g. `"myapp_production"`). Raises `NotImplementedError` on the base class as a guard. Note: `base_config` already returns string keys (via `connection_config.transform_keys(&:to_s)`), so `base_config['database']` is safe regardless of whether the original config used symbol keys.
+**`qualify_pinned_tables?`** — whether pinned models get a qualified table name, a separate question from which pool they use. Defaults to `shared_pinned_connection?`. `PostgresqlSchemaAdapter` returns `true` on both paths (#525): SQL that a tenant model generates, such as `Post.joins(:account)` or a subquery built from `Account.table_name`, runs on the tenant's connection whichever pool the pinned model has, and with a bare name it resolved there to the tenant's copy of the table. MySQL keeps the default, because `force_separate_pinned_pool`'s documented use there is tenant databases on other hosts, where a qualified cross-host join cannot work.
+
+**`pinned_table_qualifier`** — abstract; required when `qualify_pinned_tables?` returns `true`. Returns the namespace that reaches the default tenant's tables from any tenant connection: `default_tenant` for PG schema (e.g. `"public"`), `base_config['database']` for MySQL (e.g. `"myapp_production"`). Raises `NotImplementedError` on the base class as a guard. Note: `base_config` already returns string keys (via `connection_config.transform_keys(&:to_s)`), so `base_config['database']` is safe regardless of whether the original config used symbol keys.
 
 **`qualify_pinned_table_name(klass)`** — concrete on `AbstractAdapter`; qualifies the model's table name using that qualifier. Subclasses supply only the qualifier.
 
@@ -157,7 +159,7 @@ PG schema example: when `default_tenant` is `'public'`, qualification produces `
 
 **Do not apply `environmentify` to qualifiers.** `environmentify` maps tenant keys to tenant database names (e.g., `acme` → `test_acme`); it does not apply to the default connection's database/schema identifiers. `default_tenant` (PG) and `base_config['database']` (MySQL) are already the real server-side names. Environmentifying them would produce wrong names under `:prepend`/`:append` strategies.
 
-When `force_separate_pinned_pool: true`, all adapters behave as separate-pool regardless of engine capability.
+When `force_separate_pinned_pool: true`, all adapters use a separate pool regardless of engine capability. PostgreSQL schemas still qualify the name on that path; the other adapters leave it bare.
 
 ### Modified process_pinned_model
 
@@ -195,7 +197,7 @@ Implementation must also run `rg apartment_connection_established` to catch any 
 
 `clear_config` is primarily used in test suites (reconfigure between examples) and full app reload (Zeitwerk). In production, Apartment is configured once at boot; teardown is not expected.
 
-Note: the existing shared path for schema strategy (`table_name = "#{default_tenant}.#{table}"` after `establish_connection`) is replaced — not duplicated — by the new `qualify_pinned_table_name` call. The shared path qualifies *without* `establish_connection`; the separate path calls `establish_connection` *without* qualifying (since the pinned pool's `schema_search_path` handles resolution).
+Note: the existing shared path for schema strategy (`table_name = "#{default_tenant}.#{table}"` after `establish_connection`) is replaced — not duplicated — by the new `qualify_pinned_table_name` call. The shared path qualifies *without* `establish_connection`. The separate path calls `establish_connection`, and qualifies too when `qualify_pinned_tables?` is true (PostgreSQL schemas, #525). The pinned pool's `schema_search_path` already resolves the model's own queries, but SQL a tenant model builds from the name runs on the tenant's connection, which only the qualified name reaches correctly.
 
 ### pinned_model_config (Separate-Pool Path)
 

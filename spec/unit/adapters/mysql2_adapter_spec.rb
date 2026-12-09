@@ -103,6 +103,13 @@ RSpec.shared_examples('a MySQL adapter') do
       reconfigure(force_separate_pinned_pool: true)
       expect(adapter.shared_pinned_connection?).to(be(false))
     end
+
+    # MySQL keeps the separate-pool path unqualified; only PostgreSQL schemas
+    # qualify there (#525).
+    it 'leaves pinned tables unqualified when force_separate_pinned_pool is true' do
+      reconfigure(force_separate_pinned_pool: true)
+      expect(adapter.qualify_pinned_tables?).to(be(false))
+    end
   end
 
   # Qualification itself lives in AbstractAdapter; this adapter only supplies
