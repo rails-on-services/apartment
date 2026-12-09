@@ -165,6 +165,31 @@ module Apartment # rubocop:disable Metrics/ModuleLength
       @config.excluded_models
     end
 
+    AUTO_MIGRATE_TENANTS_ENV = 'APARTMENT_AUTO_MIGRATE_TENANTS'
+
+    # Whether db:migrate also migrates the tenants: APARTMENT_AUTO_MIGRATE_TENANTS when it is
+    # set, else config.auto_migrate_tenants. The Railtie's hook reads it, and an app's own
+    # hooks can read it to honour the same switch. It answers the setting, not which tasks
+    # Apartment hooks, and an explicit apartment:migrate runs whatever it says.
+    #
+    # Re-reads the variable on every call. Raises ConfigurationError when Apartment is not
+    # configured, and on a value the variable cannot hold rather than guessing: false would
+    # skip work the operator meant to run, and the config would run work they turned off.
+    def auto_migrate_tenants?
+      auto_migrate_tenants_setting.first
+    end
+
+    # @api private
+    # [auto_migrate_tenants?, the setting that answered], for the Railtie's skip message.
+    def auto_migrate_tenants_setting
+      raise(ConfigurationError, 'Apartment not configured. Call Apartment.configure first.') unless config
+
+      from_env = auto_migrate_tenants_from_env
+      return [from_env, "#{AUTO_MIGRATE_TENANTS_ENV}=#{ENV.fetch(AUTO_MIGRATE_TENANTS_ENV).strip}"] unless from_env.nil?
+
+      [config.auto_migrate_tenants, "config.auto_migrate_tenants = #{config.auto_migrate_tenants}"]
+    end
+
     def process_pinned_model(klass)
       unless adapter
         warn "[Apartment] Cannot process pinned model #{klass.name || klass.inspect}: " \
@@ -402,6 +427,19 @@ module Apartment # rubocop:disable Metrics/ModuleLength
       )
     rescue StandardError => e
       warn "[Apartment] Failed to deregister AR pool for #{pool_key}: #{e.class}: #{e.message}"
+    end
+
+    # nil when unset or blank; true or false from true/false/1/0 in any case; raises otherwise.
+    def auto_migrate_tenants_from_env
+      raw = ENV.fetch(AUTO_MIGRATE_TENANTS_ENV, '').strip
+      return if raw.empty?
+
+      case raw.downcase
+      when 'true', '1' then true
+      when 'false', '0' then false
+      else
+        raise(ConfigurationError, "#{AUTO_MIGRATE_TENANTS_ENV} must be true, false, 1, or 0, got: #{raw.inspect}")
+      end
     end
 
     # Double-checked locking: the common path (already built) skips the mutex;

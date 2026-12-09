@@ -150,15 +150,34 @@ module Apartment
     # the active_record.initialize_database initializer, so
     # ActiveRecord::Base.configurations is still empty here. Reading the YAML
     # makes no DB connection. Class method for testability.
+    #
+    # config.auto_migrate_tenants = false turns the tenant pass off, and
+    # APARTMENT_AUTO_MIGRATE_TENANTS overrides the config for one run in either
+    # direction; Apartment.auto_migrate_tenants? resolves the two. An explicit
+    # apartment:migrate always runs. The prerequisite asks first, so a value the
+    # variable cannot hold raises before the primary database migrates rather
+    # than after.
     def self.enhance_migrate_tasks!
-      ['db:migrate', primary_migrate_task_name].compact.each do |task_name|
-        next unless Rake::Task.task_defined?(task_name)
+      task_names = ['db:migrate', primary_migrate_task_name].compact.select { |name| Rake::Task.task_defined?(name) }
+      return if task_names.empty?
 
-        Rake::Task[task_name].enhance do
-          next unless Apartment.config
+      check = Rake::Task.define_task('apartment:check_auto_migrate_tenants') do
+        Apartment.auto_migrate_tenants? if Apartment.config
+      end
 
-          Rake::Task['apartment:migrate'].invoke if Rake::Task.task_defined?('apartment:migrate')
-        end
+      task_names.each do |task_name|
+        Rake::Task[task_name].enhance([check.name]) { migrate_tenants_after(task_name) }
+      end
+    end
+
+    def self.migrate_tenants_after(task_name)
+      return unless Apartment.config
+
+      migrate, source = Apartment.auto_migrate_tenants_setting
+      if migrate
+        Rake::Task['apartment:migrate'].invoke if Rake::Task.task_defined?('apartment:migrate')
+      else
+        puts("[Apartment] #{task_name} did not migrate tenants (#{source}). Run apartment:migrate to migrate them.")
       end
     end
 

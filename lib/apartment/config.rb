@@ -27,6 +27,7 @@ module Apartment
                   :active_record_log, :sql_query_tags,
                   :shard_key_prefix,
                   :ddl_role, :tenant_privilege_policy, :schema_cache_per_tenant, :check_pending_migrations,
+                  :auto_migrate_tenants,
                   :force_separate_pinned_pool, :test_fixture_cleanup, :reap_in_test,
                   :heal_tainted_connections
 
@@ -62,6 +63,9 @@ module Apartment
       @tenant_privilege_policy = nil
       @schema_cache_per_tenant = false
       @check_pending_migrations = true
+      # Run apartment:migrate after db:migrate and the primary database's db:migrate:NAME.
+      # APARTMENT_AUTO_MIGRATE_TENANTS overrides it for one run. See Railtie.enhance_migrate_tasks!.
+      @auto_migrate_tenants = true
       @force_separate_pinned_pool = false
       @reap_in_test = false
       # Reset a tenant connection left in an aborted transaction when it is checked
@@ -250,6 +254,11 @@ module Apartment
       unless [true, false].include?(@check_pending_migrations)
         raise(ConfigurationError,
               "check_pending_migrations must be true or false, got: #{@check_pending_migrations.inspect}")
+      end
+
+      unless [true, false].include?(@auto_migrate_tenants)
+        raise(ConfigurationError,
+              "auto_migrate_tenants must be true or false, got: #{@auto_migrate_tenants.inspect}")
       end
 
       unless [true, false].include?(@force_separate_pinned_pool)

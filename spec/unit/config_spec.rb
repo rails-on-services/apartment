@@ -698,6 +698,19 @@ RSpec.describe(Apartment::Config) do
     end
   end
 
+  describe 'auto_migrate_tenants' do
+    it 'defaults to true' do
+      expect(config.auto_migrate_tenants).to(be(true))
+    end
+
+    it 'rejects a non-boolean value' do
+      config.tenant_strategy = :schema
+      config.tenants_provider = -> { [] }
+      config.auto_migrate_tenants = 'false'
+      expect { config.validate! }.to(raise_error(Apartment::ConfigurationError, /auto_migrate_tenants/))
+    end
+  end
+
   describe 'check_pending_migrations' do
     it 'defaults to true' do
       expect(config.check_pending_migrations).to(be(true))
