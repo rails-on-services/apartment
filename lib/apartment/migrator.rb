@@ -234,10 +234,11 @@ module Apartment
 
     def with_migration_role(&) = self.class.with_migration_role(&)
 
-    # Read the primary's config before any tenant switch: under database-per-tenant a
-    # switched context reports the tenant's database, and the lock must be one per
-    # primary. Taken only once a context has pending work (see MigrationLock).
-    def new_pass_lock = MigrationLock.new(ActiveRecord::Base.connection_db_config)
+    # The primary's config with the tenant unset, even when the caller is inside a
+    # tenant: under database-per-tenant a tenant's config names the tenant's database,
+    # and the lock must be one per primary. Taken only once a context has pending work
+    # (see MigrationLock).
+    def new_pass_lock = MigrationLock.new(Apartment.default_connection_db_config)
 
     def evict_migration_pools
       role = Apartment.config.ddl_role

@@ -174,6 +174,19 @@ RSpec.describe('v4 Migrator integration', :integration) do
       expect(run.results.map(&:status)).to(all(eq(:skipped)))
     end
 
+    # Under database-per-tenant (MySQL here) a config read inside the switch names the
+    # tenant's database; the lock must still be the primary's.
+    it 'refuses migrate_one called inside the tenant while another process holds the lock' do
+      tenant = test_tenants.first
+      other_process.acquire!
+
+      result = Apartment::Tenant.switch(tenant) { Apartment::Migrator.new.migrate_one(tenant) }
+
+      expect(result.status).to(eq(:failed))
+      expect(result.error).to(be_a(ActiveRecord::ConcurrentMigrationError))
+      expect(widgets_table_in?(tenant)).to(be(false))
+    end
+
     it "migrates the primary under the pass lock without contending with Rails' own lock, then releases it" do
       # A version target sends the primary through Rails' migrate, which takes Rails' own
       # lock even with nothing pending, whatever state earlier specs left the primary in.

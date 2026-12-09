@@ -742,7 +742,7 @@ RSpec.describe(Apartment) do
   # shared_pinned_connection? — the adapter this build has not finished producing. That
   # recursed to SystemStackError on the first tenant switch of any process that had not
   # already built the adapter.
-  describe '.default_connection_db_config (private)' do
+  describe '.default_connection_db_config' do
     let(:db_config) { double('db_config', adapter: 'postgresql', configuration_hash: { adapter: 'postgresql' }) }
 
     before do
@@ -760,7 +760,7 @@ RSpec.describe(Apartment) do
       end
       Apartment::Current.tenant = 'acme'
 
-      described_class.send(:default_connection_db_config)
+      described_class.default_connection_db_config
 
       expect(observed).to(be_nil)
       expect(Apartment::Current.tenant).to(eq('acme'))

@@ -273,6 +273,16 @@ RSpec.describe(Apartment::Migrator) do
         expect(Apartment::MigrationLock).to(have_received(:new).with(:primary_db_config))
       end
 
+      # Under database-per-tenant a tenant's config names the tenant's database, so a
+      # lock built from it would not exclude a pass holding the primary's.
+      it 'builds the lock from the primary config when called inside a tenant' do
+        allow(ActiveRecord::Base).to(receive(:connection_db_config)) do
+          Apartment::Current.tenant ? :tenant_db_config : :primary_db_config
+        end
+        Apartment::Current.set(tenant: 'acme') { migrator.run }
+        expect(Apartment::MigrationLock).to(have_received(:new).with(:primary_db_config))
+      end
+
       it 'takes no lock when nothing is pending, so concurrent no-op passes never contend' do
         allow(mock_migration_context).to(receive(:needs_migration?).and_return(false))
         migrator.run
@@ -575,6 +585,14 @@ RSpec.describe(Apartment::Migrator) do
       expect(mock_migration_context).to(receive(:migrate).ordered.and_return([]))
       expect(pass_lock).to(receive(:release).ordered)
       migrator.migrate_one('acme')
+    end
+
+    it 'builds the pass lock from the primary config when called inside the tenant' do
+      allow(ActiveRecord::Base).to(receive(:connection_db_config)) do
+        Apartment::Current.tenant ? :tenant_db_config : :primary_db_config
+      end
+      Apartment::Current.set(tenant: 'acme') { migrator.migrate_one('acme') }
+      expect(Apartment::MigrationLock).to(have_received(:new).with(:primary_db_config))
     end
 
     it 'returns a single Result for the given tenant' do

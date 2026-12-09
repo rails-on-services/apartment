@@ -401,6 +401,34 @@ module Apartment # rubocop:disable Metrics/ModuleLength
       @pool_manager&.clear
     end
 
+    # @api private
+    # The DEFAULT connection's db_config, resolved with the tenant unset. Two callers:
+    # the adapter build (below) and Migrator's pass lock, which must lock the primary's
+    # database even when called inside a tenant, since under database-per-tenant a
+    # tenant's config names the tenant's database.
+    #
+    # Unsetting it is what breaks a circle, not a precaution: connection_db_config is
+    # connection_pool.db_config, connection_pool goes through
+    # Patches::ConnectionHandling, and that patch asks Apartment.adapter for
+    # shared_pinned_connection?. Reading this under a live tenant therefore re-enters
+    # the very build it is part of, and @adapter is not assigned until the build
+    # returns, so it recursed until SystemStackError.
+    #
+    # The circle was reachable, not theoretical. configure clears @adapter and
+    # activate! does not rebuild it, so any process whose FIRST Apartment operation is
+    # a tenant switch — a job worker, a rake task, rails runner — took it. The request
+    # path escaped by accident: Elevators::Generic resolves the adapter per request
+    # before it switches, filling the memo while no tenant is current.
+    #
+    # The default connection is also the right answer. Which engine the app runs on is
+    # a property of the app rather than of whichever tenant happens to be current, and
+    # a tenant's config is derived from the default one anyway.
+    def default_connection_db_config
+      Apartment::Current.set(tenant: nil) do
+        ActiveRecord::Base.connection_db_config
+      end
+    end
+
     private
 
     # The ActiveRecord half of a discard: deregister the shard (which disconnects the
@@ -556,30 +584,6 @@ module Apartment # rubocop:disable Metrics/ModuleLength
 
     def detect_database_adapter
       default_connection_db_config.adapter
-    end
-
-    # The DEFAULT connection's db_config, resolved with the tenant unset.
-    #
-    # Unsetting it is what breaks a circle, not a precaution: connection_db_config is
-    # connection_pool.db_config, connection_pool goes through
-    # Patches::ConnectionHandling, and that patch asks Apartment.adapter for
-    # shared_pinned_connection?. Reading this under a live tenant therefore re-enters
-    # the very build it is part of, and @adapter is not assigned until the build
-    # returns, so it recursed until SystemStackError.
-    #
-    # The circle was reachable, not theoretical. configure clears @adapter and
-    # activate! does not rebuild it, so any process whose FIRST Apartment operation is
-    # a tenant switch — a job worker, a rake task, rails runner — took it. The request
-    # path escaped by accident: Elevators::Generic resolves the adapter per request
-    # before it switches, filling the memo while no tenant is current.
-    #
-    # The default connection is also the right answer. Which engine the app runs on is
-    # a property of the app rather than of whichever tenant happens to be current, and
-    # a tenant's config is derived from the default one anyway.
-    def default_connection_db_config
-      Apartment::Current.set(tenant: nil) do
-        ActiveRecord::Base.connection_db_config
-      end
     end
   end
 end
