@@ -5,12 +5,11 @@ require 'rails'
 module Apartment
   class Railtie < Rails::Railtie
     # After all initializers run: wire up Apartment if configured.
-    config.after_initialize do
+    config.after_initialize do |app|
       next unless Apartment.config
 
       # v4 requires fiber isolation for correct CurrentAttributes propagation.
-      if defined?(ActiveSupport::IsolatedExecutionState) &&
-         ActiveSupport::IsolatedExecutionState.isolation_level == :thread
+      if Apartment::Railtie.thread_isolation_warning?(app)
         warn '[Apartment] WARNING: ActiveSupport isolation_level is :thread. ' \
              'Apartment v4 requires :fiber for correct CurrentAttributes propagation. ' \
              'Set config.active_support.isolation_level = :fiber in your application config.'
@@ -213,6 +212,23 @@ module Apartment
       return false unless elevator_class <= Apartment::Elevators::Header
 
       !opts[:trusted]
+    end
+
+    # Whether the app runs ActiveSupport's execution state per thread, which
+    # v4 warns about at boot. Rails applies
+    # config.active_support.isolation_level in an after_initialize hook of its
+    # own, which the active_support.isolation_level initializer registers after
+    # this Railtie's (registered when the gem loads), so
+    # IsolatedExecutionState.isolation_level still reads :thread here in an app
+    # that set :fiber. The app's setting decides; the current level is the
+    # fallback for an app that sets none, since Rails' hook then leaves the
+    # level alone: :thread unless the app assigned IsolatedExecutionState
+    # itself. Class method for testability.
+    def self.thread_isolation_warning?(app)
+      return false unless defined?(ActiveSupport::IsolatedExecutionState)
+
+      level = app.config.active_support.isolation_level || ActiveSupport::IsolatedExecutionState.isolation_level
+      level == :thread
     end
 
     # In test environments the reaper is more liability than asset: suites

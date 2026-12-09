@@ -114,6 +114,105 @@ if railtie_loaded
       end
     end
 
+    describe '.thread_isolation_warning?' do
+      # config.active_support is an OrderedOptions, which answers nil for a setting the app left out.
+      let(:app) do
+        config = ActiveSupport::OrderedOptions.new
+        config.active_support = ActiveSupport::OrderedOptions.new
+        Struct.new(:config).new(config)
+      end
+      let!(:original_level) { ActiveSupport::IsolatedExecutionState.isolation_level }
+
+      after { ActiveSupport::IsolatedExecutionState.isolation_level = original_level }
+
+      it 'is false when the app sets :fiber, although Rails has not applied it yet' do
+        ActiveSupport::IsolatedExecutionState.isolation_level = :thread
+        app.config.active_support.isolation_level = :fiber
+
+        expect(Apartment::Railtie.thread_isolation_warning?(app)).to(be(false))
+      end
+
+      it 'is true when the app sets :thread' do
+        ActiveSupport::IsolatedExecutionState.isolation_level = :fiber
+        app.config.active_support.isolation_level = :thread
+
+        expect(Apartment::Railtie.thread_isolation_warning?(app)).to(be(true))
+      end
+
+      it 'falls back to the current level when the app sets none' do
+        ActiveSupport::IsolatedExecutionState.isolation_level = :thread
+        expect(Apartment::Railtie.thread_isolation_warning?(app)).to(be(true))
+
+        ActiveSupport::IsolatedExecutionState.isolation_level = :fiber
+        expect(Apartment::Railtie.thread_isolation_warning?(app)).to(be(false))
+      end
+    end
+
+    # The examples above call the predicate directly, so they would still pass
+    # if the after_initialize hook read IsolatedExecutionState again. Boot a
+    # real Rails application, where Rails applies the configured level only
+    # after this Railtie's hook has run.
+    describe 'isolation level warning when a Rails application boots' do
+      let(:app_dir) { Dir.mktmpdir('apartment_isolation_app') }
+
+      before do
+        require('sqlite3')
+      rescue LoadError => e
+        skip("sqlite3 unavailable in this bundle: #{e.class}")
+      end
+
+      after { FileUtils.rm_rf(app_dir) }
+
+      def boot(isolation_level)
+        setting = isolation_level ? "config.active_support.isolation_level = #{isolation_level.inspect}" : ''
+        File.write(File.join(app_dir, 'boot.rb'), <<~RUBY)
+          $LOAD_PATH.unshift(#{File.expand_path('../../lib', __dir__).inspect})
+          require 'rails'
+          require 'active_record/railtie'
+          require 'apartment'
+          require 'apartment/railtie'
+
+          class IsolationApp < Rails::Application
+            config.root = __dir__
+            config.eager_load = false
+            config.logger = Logger.new(nil)
+            #{setting}
+            initializer('apartment.test_config', before: :load_config_initializers) do
+              Apartment.configure do |c|
+                c.tenant_strategy = :database_name
+                c.tenants_provider = -> { [] }
+                c.default_tenant = 'default'
+              end
+            end
+          end
+
+          Rails.application.initialize!
+          puts "isolation_level=\#{ActiveSupport::IsolatedExecutionState.isolation_level}"
+        RUBY
+        FileUtils.mkdir_p(File.join(app_dir, 'config'))
+        File.write(File.join(app_dir, 'config/database.yml'),
+                   { 'test' => { 'adapter' => 'sqlite3', 'database' => 'db/test.sqlite3' } }.to_yaml)
+        output, status = Open3.capture2e({ 'RAILS_ENV' => 'test' }, RbConfig.ruby, 'boot.rb', chdir: app_dir)
+        raise("boot failed:\n#{output}") unless status.success?
+
+        output
+      end
+
+      it 'does not warn in an application that sets :fiber' do
+        output = boot(:fiber)
+
+        expect(output).to(include('isolation_level=fiber'))
+        expect(output).not_to(include('isolation_level is :thread'))
+      end
+
+      it 'warns in an application that sets no isolation level' do
+        output = boot(nil)
+
+        expect(output).to(include('isolation_level=thread'))
+        expect(output).to(include('[Apartment] WARNING: ActiveSupport isolation_level is :thread'))
+      end
+    end
+
     # End-to-end coverage of the warning path: the predicate's return value is
     # tested above, but those tests would still pass if the middleware
     # initializer stopped calling the predicate or stopped emitting the
