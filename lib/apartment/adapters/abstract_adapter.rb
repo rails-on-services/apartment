@@ -788,40 +788,72 @@ module Apartment
         config.merge('pool' => size)
       end
 
-      # Separate-pool path. The model keeps the pool it always got, for the
-      # writing role, and gets one more for every other role its inherited
-      # connection has a pool for, such as the :reading role of an app that
-      # routes reads with connects_to. Rails looks a model's pool up by role, so
-      # without these a pinned read inside connected_to(role: :reading) raised
+      # Separate-pool path. The model gets a pool of its own for every role its
+      # inherited connection has a pool for: the writing role, and others such as
+      # the :reading role of an app that routes reads with connects_to. Rails
+      # looks a model's pool up by role, so without the others a pinned read
+      # inside connected_to(role: :reading) raised
       # ActiveRecord::ConnectionNotDefined. Each one is built from that role's
-      # own config (the replica, for :reading), pinned to the default tenant like
-      # the writing pool.
+      # own config, pinned to the default tenant. The writing role keeps the
+      # adapter's base config, which describes the primary, unless the model's
+      # connection belongs to a class other than ActiveRecord::Base: a base class
+      # that connects_to another database. Building it from the base config
+      # regardless sent such a model's writes to the primary, the shape the README
+      # recommends pinning. ApplicationRecord's own connects_to registers under
+      # ActiveRecord::Base, so the common shape keeps the base config. See
+      # pinned_writing_config for an owner with no writing pool to inherit.
       #
-      # The base config is registered under the writing role explicitly, not the
-      # current one: in development a model is loaded lazily, possibly inside the
-      # connected_to(role: :reading) block Rails opens for a GET, and :reading
-      # would then get the primary's config.
+      # The writing pool goes through klass.establish_connection, which also
+      # makes the model its own connection owner, and is registered under the
+      # writing role explicitly, not the current one: in development a model is
+      # loaded lazily, possibly inside the connected_to(role: :reading) block
+      # Rails opens for a GET, and :reading would then get the writing config.
       def establish_pinned_connections(klass)
-        handler = ActiveRecord::Base.connection_handler
-        inherited = klass.connection_specification_name
         writing_role = ActiveRecord.writing_role
-        ActiveRecord::Base.connected_to(role: writing_role) { klass.establish_connection(pinned_model_config) }
+        owner = klass.connection_specification_name
+        inherited = inherited_role_pools(owner, writing_role)
 
-        other_roles = handler.connection_pool_list(:all).map(&:role).uniq - [writing_role]
-        other_roles.each do |role|
-          pool = handler.retrieve_connection_pool(inherited, role: role, shard: ActiveRecord::Base.default_shard)
-          establish_pinned_role_connection(klass, role, pool.db_config) if pool
+        writing_config = pinned_writing_config(klass, owner, inherited.delete(writing_role))
+        ActiveRecord::Base.connected_to(role: writing_role) { klass.establish_connection(writing_config) }
+
+        inherited.compact.each do |role, pool|
+          ActiveRecord::Base.connection_handler.establish_connection(
+            pinned_db_config(pool.db_config), owner_name: klass, role: role, shard: ActiveRecord::Base.default_shard
+          )
         end
       end
 
-      def establish_pinned_role_connection(klass, role, role_db_config)
-        db_config = ActiveRecord::DatabaseConfigurations::HashConfig.new(
-          role_db_config.env_name,
-          role_db_config.name,
-          pinned_model_config(role_db_config.configuration_hash.transform_keys(&:to_s))
-        )
-        ActiveRecord::Base.connection_handler.establish_connection(
-          db_config, owner_name: klass, role: role, shard: ActiveRecord::Base.default_shard
+      # The adapter's base config when +owner+ is ActiveRecord::Base, else the
+      # config of +owner+'s writing pool. An owner with no writing pool on the
+      # default shard (connects_to with only a reading role, or shards: with no
+      # default:) leaves nothing to inherit, so the model keeps the base config, as
+      # before this was inherited, and the warning says so: unpinned, Rails would
+      # route that model elsewhere or raise.
+      def pinned_writing_config(klass, owner, writing_pool)
+        return pinned_model_config if owner == ActiveRecord::Base.name
+        return pinned_db_config(writing_pool.db_config) if writing_pool
+
+        warn("[Apartment] #{klass.name} is pinned under #{owner}, which has no writing connection on the " \
+             "default shard, so its writes go to the primary database. Give #{owner} a writing connection " \
+             'on the default shard if they belong elsewhere.')
+        pinned_model_config
+      end
+
+      # The pool +owner+ (a connection_specification_name) has for the writing role
+      # and every other role the handler has a pool for; nil where it has none.
+      # Read before any pinned pool is established, while the model still
+      # resolves through its base.
+      def inherited_role_pools(owner, writing_role)
+        handler = ActiveRecord::Base.connection_handler
+        roles = [writing_role, *handler.connection_pool_list(:all).map(&:role)].uniq
+        roles.index_with { |role| handler.retrieve_connection_pool(owner, role: role, shard: ActiveRecord::Base.default_shard) }
+      end
+
+      # +db_config+ (an inherited pool's) with the connection pinned to the default
+      # tenant, keeping its environment and database name.
+      def pinned_db_config(db_config)
+        ActiveRecord::DatabaseConfigurations::HashConfig.new(
+          db_config.env_name, db_config.name, pinned_model_config(db_config.configuration_hash.transform_keys(&:to_s))
         )
       end
 
