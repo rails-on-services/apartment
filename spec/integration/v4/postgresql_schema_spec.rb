@@ -211,8 +211,7 @@ RSpec.describe('v4 PostgreSQL schema integration', :integration,
     end
 
     # Wrap a cause in Apartment::ApartmentError, mirroring how ConnectionHandling
-    # re-raises pool-resolution failures (the dropped-schema error can surface
-    # there, wrapped, in dev when check_pending_migrations queries the gone schema).
+    # re-raises pool-resolution failures with the original as #cause.
     def wrapped_in_apartment_error(cause)
       begin
         raise(cause)
@@ -228,12 +227,26 @@ RSpec.describe('v4 PostgreSQL schema integration', :integration,
       Apartment.adapter.create('failsafe_gone')
       created_tenants.push('failsafe_live', 'failsafe_gone')
       # Simulate a cross-process drop: remove the schema WITHOUT notifying this
-      # process's validator, so to_regnamespace is the only ground truth.
+      # process's validator, so the catalog is the only ground truth.
       ActiveRecord::Base.connection.execute('DROP SCHEMA "failsafe_gone" CASCADE')
 
       adapter = Apartment.adapter
       expect(adapter.tenant_container_gone?(undefined_table_error, 'failsafe_gone')).to(be(true))
       expect(adapter.tenant_container_gone?(undefined_table_error, 'failsafe_live')).to(be(false))
+    end
+
+    # create_tenant quotes the name, so the schema keeps its capitals. Parsed as an
+    # identifier, 'Failsafe_Mixed' folds to failsafe_mixed and matches nothing, which
+    # turned every query error in a live tenant's request into a 404.
+    it 'matches a schema whose name has capitals exactly' do
+      Apartment.adapter.create('Failsafe_Mixed')
+      created_tenants << 'Failsafe_Mixed'
+      adapter = Apartment.adapter
+
+      expect(adapter.tenant_container_gone?(undefined_table_error, 'Failsafe_Mixed')).to(be(false))
+
+      ActiveRecord::Base.connection.execute('DROP SCHEMA "Failsafe_Mixed" CASCADE')
+      expect(adapter.tenant_container_gone?(undefined_table_error, 'Failsafe_Mixed')).to(be(true))
     end
 
     it 'classifies a StatementInvalid wrapped in ApartmentError (pool-resolution path)' do

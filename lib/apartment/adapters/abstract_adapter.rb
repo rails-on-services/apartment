@@ -152,6 +152,16 @@ module Apartment
         !tenant_container_exists?(tenant)
       end
 
+      # Authoritative check that the tenant's container exists, asked over
+      # +connection+ or, by default, the default tenant's connection. Pass one
+      # during pool resolution, where ActiveRecord::Base.connection would
+      # re-enter the pool being built. A probe that cannot answer reports true,
+      # so no caller treats an infrastructure failure as a missing tenant.
+      # Base: assume it exists, so an unimplemented adapter never evicts a live tenant.
+      def tenant_container_exists?(_tenant, connection: nil) # rubocop:disable Lint/UnusedMethodArgument
+        true
+      end
+
       # The statements Privileges.standard should execute for ctx.phase, or [] when
       # this engine needs none in that phase. A pure function of its inputs: build,
       # do not execute, so the SQL is unit-testable without a database.
@@ -588,12 +598,6 @@ module Apartment
       # Base: never, so the default adapter classifies nothing.
       def container_error?(_error)
         false
-      end
-
-      # Authoritative check that the tenant's container exists. Base: assume it
-      # does, so an unimplemented adapter never evicts a live tenant.
-      def tenant_container_exists?(_tenant)
-        true
       end
 
       # ConnectionHandling wraps non-Apartment errors raised during pool
