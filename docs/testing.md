@@ -93,6 +93,23 @@ The same reset happens again wherever Rails wraps work in its executor, which cl
 
 - **Jobs performed by the block form of `perform_enqueued_jobs`** (`perform_enqueued_jobs { ... }`, or by calling `ActiveJob::Base.execute` directly) run through `ActiveJob::Base.execute`, inside the executor, so the job runs with no tenant even when it was enqueued inside one. `perform_now`, and `perform_enqueued_jobs` without a block, call the job's `perform_now` and keep the example's tenant. In production a job backend's middleware usually carries the tenant (apartment-sidekiq stamps it on the job and switches around `perform`); under the test adapter nothing does. Carry it the same way: add the tenant in `serialize`, keep it in `deserialize`, and switch around `perform_now`. An `around_perform` callback is too late for code that reads the tenant while the job is deserialized (GlobalID arguments are located then).
 
+## A response body that raises under rack-test
+
+The elevator releases a request's tenant when Rack closes the response body (see [why the tenant lasts until the body closes](elevators.md#why-does-the-tenant-last-until-the-body-closes)). A server closes the body even when reading it raises; Puma does so in an `ensure`. rack-test, which request specs and integration tests run on, does not: it leaves reading and closing the body to `Rack::MockResponse`, which closes it only once reading has succeeded (rack-test 2.3, rack 3.2). So when a body raises while it is read, a streamed CSV export failing partway for example, the error reaches the example with the request's tenant still entered, Rails' executor for the request still open, and, with `active_record_log`, the `tenant=` log tag still pushed. Whatever the example does next runs in that tenant.
+
+Put back the tenant the rest of the example needs:
+
+```ruby
+it 'surfaces a failed export' do
+  expect { get '/exports/users.csv' }.to raise_error(ExportError)
+  Apartment::Tenant.reset # rack-test never closed the body, so the elevator never released the tenant
+
+  expect(Export.count).to eq(0)
+end
+```
+
+`reset` returns to the default tenant; `switch!` enters another. Neither completes the executor or removes the log tag; the next request through the stack does both. `ActionDispatch::Executor` completes the run left open before starting its own, which clears every `CurrentAttributes` (`Apartment::Current` included), and `Rails::Rack::Logger` clears the logger's tags as that request finishes. rspec-rails clears `Apartment::Current` before the next example, but not the log tag, which stays on later examples' log lines until another request finishes. With `:switch` callbacks set, the leave callbacks the body's close would have run come later instead: `reset` runs them, as any switch does, and so does a reset of `Apartment::Current` while the tenant is still entered.
+
 ## Cross-pool transaction visibility
 
 v4 uses pool-per-tenant connection routing. Each tenant gets its own connection pool, and a transaction held on one pool's connection is invisible to another pool's connection — even within the same test example.

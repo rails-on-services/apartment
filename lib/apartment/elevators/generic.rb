@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'rack/body_proxy'
 require 'rack/request'
 require 'apartment/tenant'
 
@@ -55,13 +56,24 @@ module Apartment
       # not-found path — turning a lingering-drop 500 into a 404. Any other
       # error, including an app-raised one, re-raises untouched. Adapters that
       # declare no failsafe error classes skip the rescue entirely.
+      #
+      # The rescue covers the app's call only, not the response body. A body
+      # the server iterates after this method has returned (a lazy body, an
+      # ActionController::Live stream) can hit the same "container gone" error,
+      # but it raises from the body's #each, outside this rescue: it reaches
+      # the server as is, and the validator's positive is not evicted for it.
+      # That is deliberate. By then the status and headers have gone up the
+      # stack, and the server may have sent them, so a 404 can no longer
+      # replace the response. The stale positive goes when the built-in
+      # validator next rebuilds (on a TTL), or when a later request hits the
+      # error inside the app's call.
       def switch_with_failsafe(tenant, request, &)
         adapter = resolve_adapter
         classes = adapter&.failsafe_error_classes
-        return Apartment::Tenant.switch(tenant, &) if classes.blank?
+        return switch_until_body_closed(tenant, &) if classes.blank?
 
         begin
-          Apartment::Tenant.switch(tenant, &)
+          switch_until_body_closed(tenant, &)
         rescue *classes => e
           raise unless adapter.tenant_container_gone?(e, tenant)
 
@@ -73,6 +85,21 @@ module Apartment
           validator.evict(tenant) if validator.respond_to?(:evict)
           handle_tenant_not_found(tenant, request)
         end
+      end
+
+      # Run the app in +tenant+ and keep the tenant entered until Rack closes the
+      # response body, not just until the app returns. A server iterates the
+      # body after the whole middleware stack has returned, so a body that does
+      # its work lazily (a streamed template, an Enumerator, ActionController::
+      # Live) runs its queries then. Live is the sharpest case: its thread
+      # shares this request's Current instance, so restoring the tenant when the
+      # app returns would take it away from a stream still writing. Rails'
+      # Executor completes on body close for the same reason. If the app raises,
+      # the tenant is restored before the error leaves this method, so the
+      # fail-safe's not-found handler runs outside it, as before.
+      def switch_until_body_closed(tenant, &)
+        (status, headers, body), release = Apartment::Tenant.switch_and_hold(tenant, &)
+        [status, headers, Rack::BodyProxy.new(body, &release)]
       end
 
       # The memoized adapter, or nil when it cannot be resolved (Apartment

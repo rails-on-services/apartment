@@ -172,7 +172,7 @@ See the [Elevators](#elevators) section for available options.
 
 `schema_cache_per_tenant`: load per-tenant schema cache files when establishing tenant pools (default: false).
 
-`active_record_log`: tag Rails log output with the current tenant using `ActiveSupport::TaggedLogging`. Log lines inside a `switch` block are tagged with `tenant=name`; nested switches stack tags (`[tenant=acme] [tenant=widgets]`). Requires `Rails.logger` to respond to `tagged` (default: false).
+`active_record_log`: tag Rails log output with the current tenant using `ActiveSupport::TaggedLogging`. Log lines inside a `switch` block are tagged with `tenant=name`; nested switches stack tags (`[tenant=acme] [tenant=widgets]`). A request's tag lasts until Rack closes the response body, so lines a streamed body logs carry it too. Requires `Rails.logger` to respond to `push_tags` and `pop_tags`, as `ActiveSupport::TaggedLogging` does (default: false).
 
 `sql_query_tags`: add a `tenant` tag to `ActiveRecord::QueryLogs` so SQL queries include a `/* tenant='name' */` comment. Visible in slow query logs, `pg_stat_activity`, and database monitoring tools (default: false).
 
@@ -328,7 +328,7 @@ Apartment::Adapters::AbstractAdapter.set_callback :switch, :before do |adapter|
 end
 ```
 
-`:switch` callbacks run wherever the tenant changes: on entering and on leaving a `switch` block, on `switch!` and `reset`, on entering and leaving `with_default_tenant`, and when `Apartment::Current` is reset with a tenant set (the Rails executor does that at the end of every request and job). A `:before` callback sees the tenant being left, an `:after` callback the tenant entered, so an `:after` callback is the place to load per-tenant context such as the current account or time zone, and to clear it when there is no tenant: context kept outside `Apartment::Current` (`Time.zone`, a thread local) would otherwise outlive its tenant. Read the tenant from `Apartment::Current.tenant`, which is `nil` after a reset: `Apartment::Tenant.current` falls back to the default tenant, so it cannot tell leaving every tenant from entering the default one.
+`:switch` callbacks run wherever the tenant changes: on entering and on leaving a `switch` block (for a request the elevator switched, on entering before the app is called and on leaving when the server closes the response body), on `switch!` and `reset`, on entering and leaving `with_default_tenant`, and when `Apartment::Current` is reset with a tenant set (the Rails executor does that at the end of every request and job). A `:before` callback sees the tenant being left, an `:after` callback the tenant entered, so an `:after` callback is the place to load per-tenant context such as the current account or time zone, and to clear it when there is no tenant: context kept outside `Apartment::Current` (`Time.zone`, a thread local) would otherwise outlive its tenant. Read the tenant from `Apartment::Current.tenant`, which is `nil` after a reset: `Apartment::Tenant.current` falls back to the default tenant, so it cannot tell leaving every tenant from entering the default one.
 
 ```ruby
 Apartment::Adapters::AbstractAdapter.set_callback :switch, :after do |_adapter|
@@ -341,6 +341,8 @@ end
 ```
 
 A callback that halts the chain (a `:before` callback that throws `:abort`, an `:around` callback that does not yield) stops the switch: `switch`, `switch!`, `reset` and `with_default_tenant` raise `Apartment::TenantSwitchHalted` without running their block, rather than run it under the previous tenant. So does an `:after` callback that leaves another tenant current (one that calls `switch!` or resets `Apartment::Current`): the previous tenant is put back, running the leave callbacks, and the error's `current` names the tenant the callback left. Names compare as strings, so a Symbol tenant is entered as usual. On the way out of a block the previous tenant is restored regardless. If a `:before` callback raises on entering a block, the tenant does not change and the block's exit callbacks do not run; a callback that raises during a reset is reported through `ActiveSupport.error_reporter` and the reset still completes. A switch issues no SQL, so neither do the callbacks unless they query. When no `:switch` callback is set, a switch does not touch the adapter at all.
+
+Customize switching with `:switch` callbacks rather than by wrapping `Apartment::Tenant.switch`: the elevator does not call `switch`, so a wrapper prepended onto it does not run for requests.
 
 Three limits come with running callbacks on every change of tenant:
 
@@ -457,7 +459,7 @@ class StreamingController < ApplicationController
 end
 ```
 
-How it works: Apartment prepends `ActionController::Live#process` with a patch that backports [rails/rails#56902](https://github.com/rails/rails/pull/56902) to released Rails versions — it points `Thread.current.active_support_execution_state` at the request fiber's hash for the duration of the request, so Rails' own `share_with` carries all `CurrentAttributes` (apartment's tenant plus any app-defined ones) into the spawned streaming thread. User-spawned threads or fibers *inside* a Live action (`Thread.new`, `Async { }`, raw `Fiber.new`) escape the patch and need explicit `Apartment::Tenant.switch` wrapping. See the [upgrading guide](docs/upgrading-to-v4.md) and [`docs/designs/rails-boundary-tenancy.md`](docs/designs/rails-boundary-tenancy.md).
+How it works: Apartment prepends `ActionController::Live#process` with a patch that backports [rails/rails#56902](https://github.com/rails/rails/pull/56902) to released Rails versions — it points `Thread.current.active_support_execution_state` at the request fiber's hash for the duration of the request, so Rails' own `share_with` carries all `CurrentAttributes` (apartment's tenant plus any app-defined ones) into the spawned streaming thread. The elevator keeps the request's tenant until Rack closes the response body, so a stream's queries after its first write (a `send_stream` CSV export with `find_each`, an SSE loop) still run in the tenant. User-spawned threads or fibers *inside* a Live action (`Thread.new`, `Async { }`, raw `Fiber.new`) escape the patch and need explicit `Apartment::Tenant.switch` wrapping. See the [upgrading guide](docs/upgrading-to-v4.md) and [`docs/designs/rails-boundary-tenancy.md`](docs/designs/rails-boundary-tenancy.md).
 
 ## Background Workers
 

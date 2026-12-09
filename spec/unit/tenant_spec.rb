@@ -67,6 +67,55 @@ RSpec.describe(Apartment::Tenant) do
     end
   end
 
+  describe '.switch_and_hold' do
+    it 'requires a block' do
+      expect { described_class.switch_and_hold('tenant1') }.to(raise_error(ArgumentError, /requires a block/))
+    end
+
+    it 'runs the block in the tenant and returns its value with a release callable' do
+      result, release = described_class.switch_and_hold('tenant1') { Apartment::Current.tenant }
+
+      expect(result).to(eq('tenant1'))
+      expect(release).to(respond_to(:call))
+    end
+
+    it 'keeps the tenant after the block returns, until release runs' do
+      Apartment::Current.tenant = 'base'
+
+      _result, release = described_class.switch_and_hold('tenant1') {}
+
+      expect(Apartment::Current.tenant).to(eq('tenant1'))
+      expect(Apartment::Current.previous_tenant).to(eq('base'))
+      release.call
+      expect(Apartment::Current.tenant).to(eq('base'))
+      expect(Apartment::Current.previous_tenant).to(be_nil)
+    end
+
+    it 'restores the previous tenant before an error from the block propagates' do
+      Apartment::Current.tenant = 'base'
+
+      expect do
+        described_class.switch_and_hold('tenant1') { raise('boom') }
+      end.to(raise_error(RuntimeError, 'boom'))
+
+      expect(Apartment::Current.tenant).to(eq('base'))
+      expect(Apartment::Current.previous_tenant).to(be_nil)
+    end
+
+    it 'refuses the default tenant when default_tenant_switch_allowed is false, as switch does' do
+      Apartment.configure do |config|
+        config.tenant_strategy = :schema
+        config.tenants_provider = -> { %w[tenant1] }
+        config.default_tenant = 'public'
+        config.default_tenant_switch_allowed = false
+      end
+
+      expect { described_class.switch_and_hold('public') {} }
+        .to(raise_error(Apartment::ApartmentError, /default_tenant_switch_allowed = false/))
+      expect(Apartment::Current.tenant).to(be_nil)
+    end
+  end
+
   # README documents AbstractAdapter.set_callback(:switch, ...); v3 ran them in
   # the adapter's switch!, v4 runs them wherever the tenant changes.
   describe ':switch callbacks' do
@@ -176,6 +225,16 @@ RSpec.describe(Apartment::Tenant) do
           expect(inside).to(be(false))
           expect(Apartment::Current.tenant).to(eq('base'))
         end
+
+        it 'raise TenantSwitchHalted from switch_and_hold without running the block' do
+          inside = false
+
+          expect { described_class.switch_and_hold('tenant1') { inside = true } }
+            .to(raise_error(Apartment::TenantSwitchHalted, /tenant 'tenant1'/))
+          expect(inside).to(be(false))
+          expect(log).not_to(include([:before, 'tenant1']))
+          expect(Apartment::Current.tenant).to(eq('base'))
+        end
       end
 
       context 'with a :before callback that throws :abort' do
@@ -197,6 +256,48 @@ RSpec.describe(Apartment::Tenant) do
         described_class.switch('tenant1') { halting = true }
 
         expect(Apartment::Current.tenant).to(eq('base'))
+      end
+    end
+
+    # The elevator enters through switch_and_hold and releases when Rack closes
+    # the response body, so leaving runs at release, not at block return.
+    describe 'through switch_and_hold' do
+      it 'run on entering before the block, and on leaving only when release runs' do
+        _result, release = described_class.switch_and_hold('tenant1') { log << [:inside, Apartment::Current.tenant] }
+        log << [:held, Apartment::Current.tenant]
+        release.call
+
+        expect(log).to(eq([[:before, 'base'], [:after, 'tenant1'], [:inside, 'tenant1'], [:held, 'tenant1'],
+                           [:before, 'tenant1'], [:after, 'base']]))
+        expect(Apartment::Current.tenant).to(eq('base'))
+      end
+
+      it 'restore the tenant when a callback raises on release' do
+        raising = false
+        callback_adapter_class.set_callback(:switch, :before) { raise('callback failed') if raising }
+        _result, release = described_class.switch_and_hold('tenant1') { nil }
+        raising = true
+
+        expect { release.call }.to(raise_error(RuntimeError, 'callback failed'))
+        expect(Apartment::Current.tenant).to(eq('base'))
+        expect(Apartment::Current.previous_tenant).to(be_nil)
+      end
+
+      it 'run the leave callbacks when Rack closes the body the elevator returned' do
+        require 'rack'
+        require 'apartment/elevators/generic'
+        app = lambda do |_env|
+          log << [:app, Apartment::Current.tenant]
+          [200, {}, ['ok']]
+        end
+        elevator = Apartment::Elevators::Generic.new(app, ->(_request) { 'tenant1' })
+
+        _status, _headers, body = elevator.call(Rack::MockRequest.env_for('/'))
+        log << [:returned, Apartment::Current.tenant]
+        body.close
+
+        expect(log).to(eq([[:before, 'base'], [:after, 'tenant1'], [:app, 'tenant1'], [:returned, 'tenant1'],
+                           [:before, 'tenant1'], [:after, 'base']]))
       end
     end
 

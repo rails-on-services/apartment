@@ -16,11 +16,44 @@ module Apartment
       def switch(tenant, &block)
         raise(ArgumentError, 'Apartment::Tenant.switch requires a block') unless block
 
+        result, release = switch_and_hold(tenant, &block)
+        release.call
+        result
+      end
+
+      # Like #switch, except the tenant outlives the block: it stays entered,
+      # and the tenant=… log tag stays pushed, until the returned release
+      # callable runs. Entering runs the adapter's :switch callbacks before the
+      # block, as #switch does; leaving runs them when release is called. If the
+      # block raises, the previous tenant is restored and the tag removed before
+      # the error propagates. This is for a scope that ends in a callback rather
+      # than a block return: the elevator holds a request's tenant until Rack
+      # closes the response body, because a streamed body runs after the
+      # middleware stack has returned. Application code uses #switch, and
+      # customizes switching with :switch callbacks.
+      #
+      # @api private
+      # @return [Array(Object, Proc)] the block's value, and the callable that
+      #   restores the previous tenant. Call it once, on the same thread or fiber.
+      def switch_and_hold(tenant, &block)
+        raise(ArgumentError, 'Apartment::Tenant.switch_and_hold requires a block') unless block
+
         guard_default_tenant_switch!(tenant)
 
         previous = Current.tenant
         callbacks = switch_callbacks?
         entered = false
+        pop_log_tag = nil
+        # The tag nests inside the callbacks: pushed once the tenant is entered,
+        # popped before the leave callbacks run. The restore sits in an ensure so
+        # a raising pop cannot leave the tenant entered; restore_tenant puts the
+        # previous tenant back even when a leave callback raises.
+        release = lambda do
+          pop_log_tag&.call
+        ensure
+          restore_tenant(previous, callbacks: callbacks && entered)
+        end
+        returned = false
         begin
           run_switch_callbacks(callbacks) do
             Current.tenant = tenant
@@ -28,14 +61,13 @@ module Apartment
             entered = true
           end
           ensure_entered!(entered, tenant)
-          if tagged_logging?
-            Rails.logger.tagged("tenant=#{tenant}", &block)
-          else
-            yield
-          end
+          pop_log_tag = push_tenant_log_tag(tenant)
+          result = yield
+          returned = true
         ensure
-          restore_tenant(previous, callbacks: callbacks && entered)
+          release.call unless returned
         end
+        [result, release]
       end
 
       # Direct switch without block. Discouraged — prefer switch with block.
@@ -544,9 +576,28 @@ module Apartment
           raise(ConfigurationError, 'Apartment adapter not configured. Call Apartment.configure first.')
       end
 
+      # Tag Rails.logger with the tenant and return the callable that removes
+      # the tag, or nil when tagging is off. The tag lasts as long as the tenant
+      # does: #switch removes it when its block returns, the elevator when Rack
+      # closes the response body, so lines a streamed body logs keep it. This is
+      # the push_tags/pop_tags pair Rails::Rack::Logger uses to keep its request
+      # tags until the body closes. The block form of #tagged cannot outlive its
+      # block, and through a BroadcastLogger with two tagged loggers it runs the
+      # block once per logger. pop_tags goes to the logger that was tagged, even
+      # if Rails.logger is reassigned in between; like #switch_and_hold's
+      # release, it must run on the thread or fiber that pushed, since the tag
+      # stack lives in ActiveSupport::IsolatedExecutionState.
+      def push_tenant_log_tag(tenant)
+        return unless tagged_logging?
+
+        logger = Rails.logger
+        logger.push_tags("tenant=#{tenant}")
+        -> { logger.pop_tags(1) }
+      end
+
       def tagged_logging?
-        Apartment.config&.active_record_log &&
-          defined?(Rails) && Rails.logger.respond_to?(:tagged)
+        Apartment.config&.active_record_log && defined?(Rails) &&
+          Rails.logger.respond_to?(:push_tags) && Rails.logger.respond_to?(:pop_tags)
       end
 
       # Resolve config.excluded_models strings into pinned model registrations.
