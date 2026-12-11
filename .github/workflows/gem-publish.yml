@@ -19,6 +19,8 @@ jobs:
       uses: ruby/setup-ruby@v1
       with:
         bundler-cache: true
-        ruby-version: .ruby-version
+        # Not .ruby-version: newer runner images build only the latest patch of each
+        # series, so an exact local pin can 404 here (the 4.0.0.alpha16 publish did).
+        ruby-version: '4.0'
     - name: Publish to RubyGems
       uses: rubygems/release-gem@v1
