@@ -21,8 +21,8 @@ All events are namespaced `<name>.apartment` and published through
 | `drop.apartment` | After a tenant schema/database is dropped | `tenant:` |
 | `pool_create.apartment` | After a tenant pool is built and tracked by the pool manager, once per cold create | `tenant:` (the pool key, `"<tenant>:<role>"`, as on `evict`) |
 | `evict.apartment` | After a tenant pool is removed from the pool manager | `tenant:`, `reason:` (`:idle`, `:lru`, `:admission`) |
-| `cap_unmet.apartment` | When the pool cap cannot be met by eviction (soft-cap breach) | `max_total:`, `current:`, `unevicted:`; plus `skipped:` (`{ pinned:, in_use:, default: }`) and `in_use_breakdown:` (`{ leased:, open_transaction: }`) on the admission path |
-| `skip_evict.apartment` | When a candidate pool is skipped during a **timer** eviction pass | `tenant:`, `reason:` (`:pinned`, `:in_use`), `eviction_reason:` (`:idle`, `:lru`); plus `busy_connections:` and `open_transactions:` when `reason: :in_use` |
+| `cap_unmet.apartment` | When the pool cap cannot be met by eviction (soft-cap breach) | `max_total:`, `current:`, `unevicted:`; plus `skipped:` (`{ pinned:, in_use:, default:, pending: }`) and `in_use_breakdown:` (`{ leased:, open_transaction: }`) on the admission path |
+| `skip_evict.apartment` | When a candidate pool is skipped during a **timer** eviction pass | `tenant:`, `reason:` (`:pinned`, `:in_use`, `:pending`), `eviction_reason:` (`:idle`, `:lru`); plus `busy_connections:` and `open_transactions:` when `reason: :in_use` |
 | `reaper_stopped.apartment` | When the background reaper is deactivated in the test environment | `reason:` (`:test_env`) |
 | `transaction_taint.apartment` | When a tenant connection is checked in while in an aborted transaction (PostgreSQL `PQTRANS_INERROR`) and is reset | `tenant:`, `pool_key:`, `open_transactions:`, `healed:` |
 | `migrate_tenant.apartment` | After migrations run for one tenant (or the primary) | `tenant:`, `versions:` (array of migration version integers) |
@@ -77,12 +77,12 @@ PostgreSQL-only in effect; MySQL and SQLite have no equivalent state.
 new pool would breach the cap and no idle pool can be freed) and from the
 background LRU reaper (when excess pools remain after a reap cycle). The
 admission path additionally carries `skipped:` — `{ pinned: n, in_use: n,
-default: n }`, the tally of candidates the scan rejected before giving up,
+default: n, pending: n }`, the tally of candidates the scan rejected before giving up,
 broken out by why. `default:` counts the default tenant's own pools, which are
 never evictable; it exists so a breach caused entirely by them cannot report
-"nothing was protected" beside a cap that could not be met. The three buckets account for
+"nothing was protected" beside a cap that could not be met. `pending:` counts pools built in the last five seconds that have no connection yet: another caller has resolved each one and not yet checked out from it, so evicting it would fail that checkout. It is normally 0 or 1, and a pending pool holds no backend connection. The four buckets account for
 every candidate the scan saw, so in an uninterrupted scan `pinned + in_use +
-default` equals `current` — and `current` is read before the incoming pool is
+default + pending` equals `current` — and `current` is read before the incoming pool is
 inserted, so it does not include it and nothing needs subtracting.
 
 **Do not alert on that equality.** It is what a clean scan produces, not an
@@ -113,6 +113,7 @@ machinery has pinned the pool (`@pinned_connection` is set). `:in_use` means at
 least one connection is leased or holds an open transaction; `busy_connections`
 and `open_transactions` are included in the payload only for `:in_use` so the
 skip is diagnosable from instrumentation without inspecting the pool.
+`:pending` means the pool was built less than five seconds ago and has no connection yet, so its first checkout has not finished; the next pass re-evaluates it.
 
 **`skip_evict` is a timer-path event only.** The synchronous admission scan walks
 every pool on every cold create, so a per-candidate event there is quadratic in
@@ -166,7 +167,7 @@ $apartment_observer = Apartment::PoolObserver.install!(
 `install!` returns the observer. Store it somewhere accessible so you can call
 `stop!` on shutdown (see teardown below).
 
-The `sink` runs **inline on the thread that emitted the event** — for `evict` / `cap_unmet` / `skip_evict` that can be the reaper thread or, during admission, a request thread holding the pool-creation lock. `pool_create` runs on the thread that built the pool, after that lock is released but before the caller has used the pool: a subscriber that resolves another tenant's pool can, under a pool cap (`max_tenant_pools` or `max_tenant_connections`), trigger an admission that evicts the pool just built, so record the event and do nothing else there. Keep the sink **non-blocking**: enqueue to your metrics client and return. A sink that does slow synchronous I/O will stall pool reaping/admission. (It never *raises* into the gem — failures are rescued — but it can *block*.)
+The `sink` runs **inline on the thread that emitted the event** — for `evict` / `cap_unmet` / `skip_evict` that can be the reaper thread or, during admission, a request thread holding the pool-creation lock. `pool_create` runs on the thread that built the pool, after that lock is released but before the caller has used the pool, so record the event and do nothing else there. (An admission that a subscriber triggers under a pool cap no longer evicts the pool just built: it is `pending` until its first checkout.) Keep the sink **non-blocking**: enqueue to your metrics client and return. A sink that does slow synchronous I/O will stall pool reaping/admission. (It never *raises* into the gem — failures are rescued — but it can *block*.)
 
 #### Preforking servers (Puma cluster, Unicorn, Sidekiq with preload)
 

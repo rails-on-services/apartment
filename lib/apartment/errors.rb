@@ -53,7 +53,8 @@ module Apartment
       super(
         "Tenant pool capacity reached: #{current.inspect} tenant pools open, " \
         "the effective pool budget is #{max_total.inspect}, and no idle pool " \
-        'could be evicted to admit another (all pinned or in use). Raise ' \
+        'could be evicted to admit another (all pinned, in use, or built in the ' \
+        'last few seconds and not yet checked out). Raise ' \
         'max_tenant_pools, or raise max_tenant_connections (which derives the ' \
         'pool budget as max_tenant_connections / tenant_pool_size), reduce ' \
         'concurrent tenants, or set pool_overflow_policy to :evict_idle to ' \

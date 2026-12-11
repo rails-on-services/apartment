@@ -7,8 +7,8 @@ always registered a new pool, and the cap was enforced only later by the
 `PoolReaper`, which skips in-use/pinned pools. A create-heavy fan-out could exceed
 `max_total × pool_size` indefinitely. Fix: **synchronous admission control** — when a
 new pool would breach the cap, `fetch_or_create` evicts the LRU *idle* pool inline
-before establishing the new one. When no pool can be evicted (all pinned/in-use), a
-`pool_overflow_policy` decides: **`:evict_idle`** (default, soft cap — allow the pool,
+before establishing the new one. When no pool can be evicted (all pinned, in use, or
+not yet checked out), a `pool_overflow_policy` decides: **`:evict_idle`** (default, soft cap — allow the pool,
 emit `:cap_unmet`) or **`:raise`** (`PoolCapacityReached`, hard fail). The reaper keeps
 running as the steady-state trimmer.
 
@@ -123,6 +123,27 @@ Blast radius of `:raise`: `PoolCapacityReached` propagates out of the create pat
 surfaces as a 500 in a web request or a failed job — intentional load-shedding, not a
 silent drop. `:evict_idle` (default) never fails a request.
 
+### A new pool is protected until its first checkout (#530)
+
+`fetch_or_admit` inserts the new pool and releases `@create_mutex` before the caller leases a connection from it. Until that lease the pool has no connection, so neither `:pinned` nor `:in_use` applied, and an admission on another thread (or the timer's LRU pass) could evict it whenever it was the only candidate left: the state a cap is already struggling in, with every older pool leased. If the eviction finished before the first checkout, the checkout raised `ActiveRecord::ConnectionNotEstablished`, because Rails' `remove_connection_pool` turns off the pool's `automatic_reconnect`. If it landed during the first checkout, the evictor's `disconnect!` waited for it (up to twice `checkout_timeout`, while holding `@create_mutex`, so every cold create in the process waited too), then took the connection back; the caller's next query reconnected it outside any pool the gem or ActiveRecord still tracks, so nothing counted it against the cap and nothing closed it.
+
+The fix is a third protection reason, `:pending`: the pool was inserted less than `PoolReaper::FIRST_CHECKOUT_GRACE` (5 seconds) ago and has no connection yet. Both halves come from state that already exists:
+
+- `PoolManager` records when it inserted each pool (monotonic clock), separately from the last-use timestamp that every `get` refreshes.
+- "No connection yet" is `pool.connections.empty?`. ActiveRecord adds a pool's first connection in `adopt_connection` and leases it inside the same `synchronize` block, and `ConnectionPool#connections` reads under that lock, so a pool goes from `:pending` straight to `:in_use` with no moment where it is neither. Verified on Rails 8.1.2.1, 8.1.4.1, and main at da9383d6.
+
+The connect itself is not inside the window. Rails 8.1 adapters connect lazily: `new_connection` builds the adapter object, and the socket opens on first use, after the lease, where `:in_use` already protects the pool. What the grace covers is object construction plus whatever the caller does between resolving the pool and leasing from it, which is microseconds to milliseconds in normal use. The stall described above needs a `new_connection` that blocks; the spec for it stubs one.
+
+**Why the reaper reads the pool instead of a checkout hook clearing a flag.** A hook would have to extend every tenant pool (the `TransactionTaint` extension can't carry it, because `heal_tainted_connections` can turn that off), would run on every checkout for the life of the pool, and would still need the age limit for a pool that is never checked out. Reading `connections` gives the same transition at the cost of one synchronized read per candidate younger than the grace window; older candidates are ruled out by the timestamp alone.
+
+**Why a fixed 5 seconds and no option.** The limit exists only for a pool that is resolved and never checked out (a metadata read), which would otherwise stay protected forever. Such a pool holds no connection, so protecting it costs a slot in the pool count, not a backend connection. Five seconds is far above the normal window and short next to any reaper interval or idle timeout, and a setting with no observable effect in normal use is one nobody can tune.
+
+**Accounting.** Admission tallies a pending candidate in `skipped[:pending]`, so the buckets still sum to `current`; the timer paths emit `skip_evict` with `reason: :pending`.
+
+**Interaction with the overflow policy.** Under `:evict_idle`, a pending candidate the scan has to skip means one more soft-overflow pool for at most five seconds, and that pool holds no connection. Under `:raise`, an admission whose only evictable candidate is pending raises `PoolCapacityReached` instead of evicting a pool another thread is about to use: the trade `:raise` already makes for busy pools, applied to one more kind of busy.
+
+**What it does not close.** The check-then-act race on `PoolManager#remove` (a pool leased between the in-use check and the removal) is unchanged. This closes only the window the manager can see, between its own insert and the first lease.
+
 ## Alternatives considered
 
 - **Enforce in the reaper only (status quo).** Eventually-consistent; cannot bound a
@@ -177,7 +198,9 @@ silent drop. `:evict_idle` (default) never fails a request.
   race the background reaper already has (see `docs/testing.md`, "Pool lifecycle in
   tests") — admission adds a request-thread trigger but no new race class. Cost of an
   unlucky race is an in-flight query error on that pool, not cross-tenant data loss
-  (pool config is tenant-specific; disconnect fails closed).
+  (pool config is tenant-specific; disconnect fails closed). The longer window between a
+  pool's insert and its creator's first checkout is closed by `:pending` (above); this
+  bullet is about pools that already had a connection.
 - **Do not resolve tenant pools from eviction hooks or admission-time subscribers.**
   `@create_mutex` is non-reentrant; a custom `on_evict` callback or `:evict`/`:cap_unmet`
   subscriber that calls `ActiveRecord::Base.connection_pool` for an uncached tenant on
@@ -197,3 +220,5 @@ silent drop. `:evict_idle` (default) never fails a request.
   stays `<= max_total` across a create fan-out with idle pools, without running the
   reaper.
 - No regression to the reaper timer path (idle + LRU eviction specs unchanged).
+- A pool with no connection, built within `FIRST_CHECKOUT_GRACE`, is skipped and tallied as `pending` by admission and reported as `skip_evict` `reason: :pending` by the timer; past the grace, or once it has an idle connection, it is evicted as before; `:raise` raises rather than evict it.
+- With real ActiveRecord pools (`spec/integration/v4/pool_admission_spec.rb`): a pool resolved and not yet checked out survives an admission and serves its first query, and an admission that lands while the first checkout is blocked inside a stubbed `new_connection` leaves the pool tracked and holding that connection.
