@@ -12,9 +12,10 @@ module Apartment
     def initialize
       @pools = Concurrent::Map.new
       @timestamps = Concurrent::Map.new
-      # When each pool was inserted. Separate from @timestamps, which every #get
-      # refreshes: PoolReaper protects a pool for a few seconds after its insert,
-      # until its first checkout, and reuse must not extend that.
+      # [pool, monotonic time] for each pool's insert. Separate from @timestamps,
+      # which every #get refreshes: PoolReaper protects a pool for a few seconds
+      # after its insert, until its first checkout, and reuse must not extend
+      # that. The pool is kept so #remove forgets only its own entry.
       @created_at = Concurrent::Map.new
       @create_mutex = Mutex.new
       @admission_controller = nil
@@ -30,7 +31,7 @@ module Apartment
       created = false
       pool = @pools.compute_if_absent(tenant_key) do
         created = true
-        yield.tap { record_insert(tenant_key) }
+        yield.tap { |new_pool| record_insert(tenant_key, new_pool) }
       end
       touch(tenant_key)
       instrument_pool_create(tenant_key) if created
@@ -53,8 +54,8 @@ module Apartment
     # True when +tenant_key+'s pool was inserted less than +seconds+ ago. Reuse
     # does not reset it; removing the pool forgets it.
     def created_within?(tenant_key, seconds)
-      inserted = @created_at[tenant_key]
-      !inserted.nil? && monotonic_now - inserted < seconds
+      _pool, inserted_at = @created_at[tenant_key]
+      !inserted_at.nil? && monotonic_now - inserted_at < seconds
     end
 
     # Delete pool first, then timestamp. This ordering prevents a concurrent
@@ -89,7 +90,7 @@ module Apartment
     def remove(tenant_key)
       pool = @pools.delete(tenant_key)
       @timestamps.delete(tenant_key)
-      @created_at.delete(tenant_key)
+      forget_insert(tenant_key, pool) if pool
       pool
     end
 
@@ -201,7 +202,7 @@ module Apartment
 
         @admission_controller.admit!(tenant_key)
         new_pool = yield
-        record_insert(tenant_key)
+        record_insert(tenant_key, new_pool)
         @pools[tenant_key] = new_pool
         # Stamped under the lock that inserted it, unlike the uncapped path, so a
         # later admission never counts this pool in current while its LRU scan,
@@ -226,8 +227,18 @@ module Apartment
     end
 
     # Before the insert, so a pool is never visible without its insert time.
-    def record_insert(tenant_key)
-      @created_at[tenant_key] = monotonic_now
+    def record_insert(tenant_key, pool)
+      @created_at[tenant_key] = [pool, monotonic_now].freeze
+    end
+
+    # Only if the entry is the removed pool's. The reaper's timer path removes
+    # without the creation lock, so a replacement can record its own insert
+    # between this remove's pool delete and this call; deleting by key alone
+    # would strip the replacement's protection.
+    def forget_insert(tenant_key, pool)
+      @created_at.compute_if_present(tenant_key) do |entry|
+        entry.first.equal?(pool) ? nil : entry
+      end
     end
 
     def touch_and_return(tenant_key, pool)

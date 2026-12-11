@@ -865,7 +865,7 @@ RSpec.describe(Apartment::PoolReaper) do
 
       def age_insert(tenant, seconds)
         pool_manager.instance_variable_get(:@created_at)[tenant] =
-          Process.clock_gettime(Process::CLOCK_MONOTONIC) - seconds
+          [pool_manager.peek(tenant), Process.clock_gettime(Process::CLOCK_MONOTONIC) - seconds]
       end
 
       before do
@@ -918,6 +918,25 @@ RSpec.describe(Apartment::PoolReaper) do
         expect(disconnect_calls).to(eq(['fresh']))
       end
 
+      # The first connection is adopted and leased between two reads of the
+      # pool: the first read sees none, every later one sees it leased. Read
+      # in_use-then-pending, both guards answered no and the pool was evicted
+      # mid-checkout. Pending reads first, so whichever read sees the lease is
+      # the in_use one.
+      it 'protects a pool whose first connection arrives between the protection reads' do
+        leased = Object.new
+        leased.define_singleton_method(:in_use?) { true }
+        leased.define_singleton_method(:open_transactions) { 0 }
+        reads = 0
+        arriving = Object.new
+        arriving.define_singleton_method(:connections) { (reads += 1) == 1 ? [] : [leased] }
+        pool_manager.fetch_or_create('arriving') { arriving }
+
+        reaper.admit!('incoming')
+
+        expect(pool_manager.tracked?('arriving')).to(be(true))
+      end
+
       it 'with :raise raises PoolCapacityReached rather than evict it' do
         raising = described_class.new(
           pool_manager: pool_manager, interval: 0.05, idle_timeout: 999,
@@ -932,6 +951,24 @@ RSpec.describe(Apartment::PoolReaper) do
   end
 
   describe 'pending pool protection on the timer path' do
+    it 'skips a pool just built with no connection on the idle pass' do
+      fresh = Object.new
+      fresh.define_singleton_method(:connections) { [] }
+      pool_manager.fetch_or_create('fresh') { fresh }
+      pool_manager.instance_variable_get(:@timestamps)['fresh'] =
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) - 10
+      events = Concurrent::Array.new
+      ActiveSupport::Notifications.subscribe('skip_evict.apartment') { |e| events << e }
+
+      reaper.run_cycle
+
+      expect(pool_manager.tracked?('fresh')).to(be(true))
+      expect(events.map { |e| e.payload.slice(:reason, :eviction_reason) })
+        .to(eq([{ reason: :pending, eviction_reason: :idle }]))
+    ensure
+      ActiveSupport::Notifications.unsubscribe('skip_evict.apartment')
+    end
+
     it 'skips a pool just built with no connection and reports it as pending' do
       lru_reaper = described_class.new(
         pool_manager: pool_manager, interval: 0.05, idle_timeout: 999, max_total: 1, on_evict: on_evict

@@ -10,9 +10,11 @@ module Apartment
   class PoolReaper # rubocop:disable Metrics/ClassLength
     # Seconds a pool stays protected after its insert while it has no connection
     # yet: the window between building a pool and its creator's first checkout,
-    # normally microseconds to milliseconds. The limit only frees a pool that is
-    # resolved and never checked out, which holds no connection, so it is fixed
-    # rather than configurable. See docs/designs/pool-admission-control.md (#530).
+    # normally microseconds to milliseconds. The limit is there to free a pool
+    # that is resolved and never checked out, which holds no connection; a
+    # creator slower than this to check out loses the protection, as before it
+    # existed. Fixed rather than configurable. See
+    # docs/designs/pool-admission-control.md (#530).
     FIRST_CHECKOUT_GRACE = 5
 
     # Reap cadence (seconds) and the idle window (seconds) a pool must exceed
@@ -286,10 +288,17 @@ module Apartment
     # or nil when it can. Split out of protected_pool? so the admission scan can
     # classify a candidate without paying for instrumentation — see
     # evict_one_for_admission.
+    #
+    # :pending is read before :in_use on purpose. Each reads the pool's
+    # connections separately, and the creator can adopt and lease its first
+    # connection between the two reads. Read the other way round, the first
+    # read saw no lease and the second saw a connection, so neither guard held
+    # and the pool was evicted mid-checkout. In this order a read that sees the
+    # connection falls through to the :in_use read, which sees it leased.
     def protection_reason(pool, tenant)
       return :pinned if pool_pinned?(pool)
-      return :in_use if pool_in_use?(pool)
       return :pending if awaiting_first_checkout?(pool, tenant)
+      return :in_use if pool_in_use?(pool)
 
       nil
     end

@@ -80,7 +80,7 @@ admission path additionally carries `skipped:` — `{ pinned: n, in_use: n,
 default: n, pending: n }`, the tally of candidates the scan rejected before giving up,
 broken out by why. `default:` counts the default tenant's own pools, which are
 never evictable; it exists so a breach caused entirely by them cannot report
-"nothing was protected" beside a cap that could not be met. `pending:` counts pools built in the last five seconds that have no connection yet: another caller has resolved each one and not yet checked out from it, so evicting it would fail that checkout. It is normally 0 or 1, and a pending pool holds no backend connection. The four buckets account for
+"nothing was protected" beside a cap that could not be met. `pending:` counts pools built in the last five seconds that hold no connection, normally because the caller that resolved one has not finished its first checkout, which evicting the pool would fail. It is normally 0 or 1, and a pending pool holds no backend connection. The four buckets account for
 every candidate the scan saw, so in an uninterrupted scan `pinned + in_use +
 default + pending` equals `current` — and `current` is read before the incoming pool is
 inserted, so it does not include it and nothing needs subtracting.
@@ -113,7 +113,7 @@ machinery has pinned the pool (`@pinned_connection` is set). `:in_use` means at
 least one connection is leased or holds an open transaction; `busy_connections`
 and `open_transactions` are included in the payload only for `:in_use` so the
 skip is diagnosable from instrumentation without inspecting the pool.
-`:pending` means the pool was built less than five seconds ago and has no connection yet, so its first checkout has not finished; the next pass re-evaluates it.
+`:pending` means the pool was built less than five seconds ago and holds no connection, normally because its first checkout has not finished; the next pass re-evaluates it.
 
 **`skip_evict` is a timer-path event only.** The synchronous admission scan walks
 every pool on every cold create, so a per-candidate event there is quadratic in

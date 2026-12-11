@@ -223,7 +223,7 @@ RSpec.describe(Apartment::PoolManager) do
   describe '#created_within?' do
     def age_insert(tenant_key, seconds)
       manager.instance_variable_get(:@created_at)[tenant_key] =
-        Process.clock_gettime(Process::CLOCK_MONOTONIC) - seconds
+        [manager.peek(tenant_key), Process.clock_gettime(Process::CLOCK_MONOTONIC) - seconds]
     end
 
     it 'is true for a pool just built, with or without an admission controller' do
@@ -254,6 +254,23 @@ RSpec.describe(Apartment::PoolManager) do
       manager.remove('tenant_a')
 
       expect(manager.created_within?('tenant_a', 5)).to(be(false))
+    end
+
+    # The reaper's timer path removes pools without the creation lock, so a
+    # replacement can be built between remove's pool delete and its insert-time
+    # delete. Remove forgets the insert time of the pool it removed, not the
+    # replacement's.
+    it "keeps a replacement's insert time when the pool it replaced is removed" do
+      manager.fetch_or_create('tenant_a') { 'pool_a' }
+      pools = manager.instance_variable_get(:@pools)
+      allow(pools).to(receive(:delete).and_wrap_original do |original, key|
+        original.call(key).tap { manager.fetch_or_create(key) { 'pool_a2' } }
+      end)
+
+      manager.remove('tenant_a')
+
+      expect(manager.peek('tenant_a')).to(eq('pool_a2'))
+      expect(manager.created_within?('tenant_a', 5)).to(be(true))
     end
 
     it 'starts over when a removed pool is built again' do

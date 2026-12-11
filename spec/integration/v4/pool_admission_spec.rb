@@ -82,8 +82,11 @@ RSpec.describe('v4 pool admission of a pool not yet checked out', :integration) 
   end
 
   # moskvin's case on #530: the admission lands while B's first checkout is still
-  # inside new_connection. The evictor's disconnect! waited for that connection,
-  # then took it back, and B's next query reconnected it outside every pool.
+  # inside new_connection. The evictor's disconnect! waited for that connection
+  # (up to twice checkout_timeout), then took it back, and B's next query
+  # reconnected it outside every pool. The gate stays closed until admission has
+  # finished, so the checkout cannot complete first and turn B :in_use, which
+  # would let the unprotected code pass.
   it 'does not take back the connection a first checkout is still opening' do
     _, tenant_b, tenant_c = test_tenants
     pool_b = Apartment::Tenant.switch(tenant_b) { ActiveRecord::Base.connection_pool }
@@ -104,22 +107,23 @@ RSpec.describe('v4 pool admission of a pool not yet checked out', :integration) 
     ensure
       pool_b.checkin(conn) if conn
     end
-    opening.pop
+    raise('first checkout never reached new_connection') unless opening.pop(timeout: 5)
 
     admission = Thread.new do # rubocop:disable ThreadSafety/NewThread
       Apartment::Tenant.switch(tenant_c) { ActiveRecord::Base.connection_pool }
     end
-    admission.join(0.5) # unprotected, it is now waiting on the checkout inside disconnect!
+    admitted_while_opening = admission.join(5)
     gate << true
-    conn_b = checked_out.pop
-    admission.join
+    conn_b = checked_out.pop(timeout: 5)
+    admission.join(15)
 
     expect(pool_b.connections).to(eq([conn_b]))
     expect(Apartment.pool_manager.peek(pool_key(tenant_b))).to(equal(pool_b))
+    expect(admitted_while_opening).not_to(be_nil)
   ensure
     gate&.push(true)
     release&.push(true)
-    first_checkout&.join
-    admission&.join
+    first_checkout&.join(15)
+    admission&.join(15)
   end
 end
