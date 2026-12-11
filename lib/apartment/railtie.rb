@@ -134,7 +134,12 @@ module Apartment
     end
 
     # Run apartment:migrate after the primary database migrates: after
-    # db:migrate, and after db:migrate:NAME for the primary database.
+    # db:migrate, after db:migrate:NAME for the primary database, and after
+    # db:prepare, which Rails' generated bin/docker-entrypoint and bin/setup call
+    # and which migrates through DatabaseTasks.prepare_all without invoking
+    # db:migrate. The pass runs even when db:prepare loaded a schema into a new
+    # database instead of migrating, because it runs after the seeds, which may
+    # have created tenants.
     #
     # Rails defines db:migrate:NAME only when the environment has more than one
     # database, so a single-database app has db:migrate alone and needs that
@@ -157,7 +162,8 @@ module Apartment
     # variable cannot hold raises before the primary database migrates rather
     # than after.
     def self.enhance_migrate_tasks!
-      task_names = ['db:migrate', primary_migrate_task_name].compact.select { |name| Rake::Task.task_defined?(name) }
+      task_names = ['db:migrate', primary_migrate_task_name, 'db:prepare'].compact
+        .select { |name| Rake::Task.task_defined?(name) }
       return if task_names.empty?
 
       check = Rake::Task.define_task('apartment:check_auto_migrate_tenants') do
@@ -172,22 +178,35 @@ module Apartment
     def self.migrate_tenants_after(task_name)
       return unless Apartment.config
 
-      migrate, source = Apartment.auto_migrate_tenants_setting
-      unless migrate
-        puts("[Apartment] #{task_name} did not migrate tenants (#{source}). Run apartment:migrate to migrate them.")
-        return
-      end
-
-      # VERSION=0 has just reverted the primary. Passing 0 on would revert the tenants through
-      # tenants_provider, which usually reads a table that revert dropped; reading it as latest, as
-      # this hook once did, migrated the primary straight back up.
-      if ActiveRecord::Tasks::DatabaseTasks.target_version&.zero?
-        puts("[Apartment] #{task_name} did not migrate tenants (VERSION=0); they keep their current version.")
+      if (reason = tenant_pass_skip_reason(task_name))
+        puts("[Apartment] #{task_name} did not migrate tenants #{reason}")
         return
       end
 
       Rake::Task['apartment:migrate'].invoke if Rake::Task.task_defined?('apartment:migrate')
     end
+
+    # Why the hook after task_name leaves the tenants alone, or nil when it migrates them.
+    def self.tenant_pass_skip_reason(task_name)
+      migrate, source = Apartment.auto_migrate_tenants_setting
+      return "(#{source}). Run apartment:migrate to migrate them." unless migrate
+
+      version = ActiveRecord::Tasks::DatabaseTasks.target_version
+
+      # Under db:prepare, VERSION runs only the one pending migration it names, and never reverts.
+      # apartment:migrate VERSION moves the primary and every tenant to that version in either
+      # direction, so no value passed on matches what db:prepare did, and VERSION=0 would revert
+      # everything db:prepare left alone. Any non-empty value, a stray one included, skips the pass.
+      if version && task_name == 'db:prepare'
+        return "(VERSION=#{ENV.fetch('VERSION')}). Unset VERSION and run apartment:migrate to migrate them."
+      end
+
+      # VERSION=0 has just reverted the primary. Passing 0 on would revert the tenants through
+      # tenants_provider, which usually reads a table that revert dropped; reading it as latest, as
+      # this hook once did, migrated the primary straight back up.
+      '(VERSION=0); they keep their current version.' if version&.zero?
+    end
+    private_class_method :tenant_pass_skip_reason
 
     def self.primary_migrate_task_name
       databases = ActiveRecord::Tasks::DatabaseTasks.setup_initial_database_yaml
