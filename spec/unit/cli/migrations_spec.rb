@@ -83,6 +83,42 @@ RSpec.describe(Apartment::CLI::Migrations) do
         ENV['VERSION'] = original
       end
 
+      describe 'VERSION, read as Rails reads it' do
+        around do |example|
+          original = ENV.fetch('VERSION', nil)
+          example.run
+        ensure
+          ENV['VERSION'] = original
+        end
+
+        it 'passes VERSION=0 through as zero, not latest' do
+          ENV['VERSION'] = '0'
+          expect(Apartment::Migrator).to(receive(:new)
+            .with(hash_including(version: 0)).and_return(double(run: migration_run)))
+          run_command('migrate')
+        end
+
+        it 'passes --version=0 through as zero' do
+          expect(Apartment::Migrator).to(receive(:new)
+            .with(hash_including(version: 0)).and_return(double(run: migration_run)))
+          run_command('migrate', '--version=0')
+        end
+
+        it 'reads an empty VERSION as latest' do
+          ENV['VERSION'] = ''
+          expect(Apartment::Migrator).to(receive(:new)
+            .with(hash_including(version: nil)).and_return(double(run: migration_run)))
+          run_command('migrate')
+        end
+
+        # 'abc'.to_i is 0: read as zero rather than latest, a typo would revert every tenant
+        it 'rejects a malformed VERSION before building a migrator' do
+          ENV['VERSION'] = 'abc'
+          expect { run_command('migrate') }.to(raise_error(/Invalid format of target version: `VERSION=abc`/))
+          expect(Apartment::Migrator).not_to(have_received(:new))
+        end
+      end
+
       it 'defaults threads to config value' do
         Apartment.configure do |c|
           c.tenant_strategy = :schema

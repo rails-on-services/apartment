@@ -88,9 +88,15 @@ Elevators are Rack middleware that automatically detect tenant from HTTP request
 
 Returning nil (not default_tenant name) allows Apartment core to handle fallback logic. Separation of concerns.
 
-### Why ensure Block in call()?
+### Why Does the Tenant Last Until the Body Closes?
 
-Guarantees tenant cleanup even if application code raises. Prevents request bleeding into next request's tenant context.
+A Rack server iterates the response body after the whole middleware stack has returned, so a body that does its work lazily (a streamed template, an `Enumerator`, `ActionController::Live`) runs its queries after the elevator's `call` has returned. The elevator therefore keeps the request's tenant entered until Rack closes the body, the same lifetime Rails' Executor uses. `ActionController::Live` is the sharpest case: its streaming thread shares the request's `CurrentAttributes` instance, so restoring the tenant when `call` returns would take it away from a stream that is still writing.
+
+If the application raises, the tenant is restored before the error leaves the elevator, so it never bleeds into error handling or the next request.
+
+The `tenant=` log tag (`active_record_log`) lasts as long as the tenant: lines logged while the body streams carry it, and closing the body removes it.
+
+**The body must be closed on the thread or fiber that called the app.** Closing it restores the tenant for whichever thread or fiber runs the close: `Apartment::Current`, like every `CurrentAttributes`, and the log tag both live in `ActiveSupport::IsolatedExecutionState`, which is per thread under `:thread` isolation and per fiber under `:fiber`. Puma calls the app and closes the body on the same thread. A server that closed the body on another fiber would, under `:fiber` isolation, restore that fiber's tenant and leave the request's own entered. Rails' Executor has the same requirement, since its state is per thread or fiber too and it completes when the response finishes, as do the request log tags `Rails::Rack::Logger` pushes.
 
 ### Why Rack::Request Object?
 
@@ -102,11 +108,11 @@ Standard interface. Access to host, headers, session, cookies. Database-independ
 1. Rack request enters application
 2. Elevator middleware intercepts (positioned early)
 3. Calls `parse_tenant_name(request)` - strategy determines tenant
-4. Calls `Apartment::Tenant.switch(tenant) { @app.call(env) }`
+4. Calls `Apartment::Tenant.switch_and_hold(tenant) { @app.call(env) }`, which enters the tenant (running the `:switch` callbacks) and leaves it entered when the app returns
 5. Application processes in tenant context
-6. Ensure block resets tenant after response
+6. Wraps the response body in a `Rack::BodyProxy`; the server iterates the body (still in the tenant) and closes it on the same thread or fiber, and the close removes the `tenant=` log tag and restores the previous tenant, running the `:switch` callbacks
 
-**Critical**: Step 6 happens even on exceptions. Why? Prevent tenant leakage.
+**Critical**: if the application raises in step 5, the tenant is restored before the error propagates. Why? Prevent tenant leakage.
 
 ## Performance Considerations
 
@@ -197,7 +203,7 @@ Different applications have different caching strategies (Redis, Memcached, Rail
 
 **Solution**: Use `Rack::MockRequest` to simulate requests with different hosts.
 
-**Pattern**: Mock `Apartment::Tenant.switch` to verify correct tenant extracted.
+**Pattern**: Have the downstream app record `Apartment::Current.tenant`, assert on it, then close the response body to release the tenant. The elevator enters through `Apartment::Tenant.switch_and_hold`, not `switch`, so a mock of `switch` never sees a request.
 
 **See**: `spec/unit/elevators/` for examples
 

@@ -63,16 +63,17 @@ module Apartment
 
       # Reset per scan: the tally that matters is the one from the pass that
       # gave up, not a sum over passes that each evicted something.
-      skipped = nil
+      skipped = in_use_breakdown = nil
       loop do
         break if @pool_manager.total_pools < @max_total
 
         skipped = { pinned: 0, in_use: 0, default: 0 }
-        break unless evict_one_for_admission(incoming_tenant_key, skipped)
+        in_use_breakdown = { leased: 0, open_transaction: 0 }
+        break unless evict_one_for_admission(incoming_tenant_key, skipped, in_use_breakdown)
       end
       return if @pool_manager.total_pools < @max_total
 
-      apply_overflow_policy(skipped)
+      apply_overflow_policy(skipped, in_use_breakdown)
     end
 
     def start
@@ -153,7 +154,7 @@ module Apartment
       # its backend unless we close it here. See docs/designs/out-of-band-tenant-ddl.md.
       Apartment.disconnect_removed_pool(pool, tenant)
       deregister_from_ar_handler(tenant)
-      Instrumentation.instrument(:evict, tenant: tenant, reason: reason)
+      Instrumentation.instrument_isolated(:evict, tenant: tenant, reason: reason)
       @on_evict&.call(tenant, pool)
       pool
     end
@@ -170,7 +171,9 @@ module Apartment
     # The aggregate lands on :cap_unmet once per admission instead. The timer
     # paths keep their per-candidate events — there the scan is once per reap
     # cycle, and "this tenant has been skipped for N cycles" is the signal.
-    def evict_one_for_admission(incoming_tenant_key, skipped)
+    # Each :in_use candidate is also tallied into +in_use_breakdown+, so the two
+    # always sum to skipped[:in_use].
+    def evict_one_for_admission(incoming_tenant_key, skipped, in_use_breakdown)
       @pool_manager.lru_tenants(count: @pool_manager.total_pools).each do |tenant|
         next if tenant == incoming_tenant_key
 
@@ -183,8 +186,13 @@ module Apartment
           next
         end
 
-        if (reason = protection_reason(@pool_manager.peek(tenant)))
+        pool = @pool_manager.peek(tenant)
+        if (reason = protection_reason(pool))
+          # Classify before counting either: a raise here reaches the rescue
+          # below with neither tally moved, so the breakdown cannot fall short.
+          kind = in_use_kind(pool) if reason == :in_use
           skipped[reason] += 1
+          in_use_breakdown[kind] += 1 if kind
           next
         end
 
@@ -200,7 +208,7 @@ module Apartment
     # or in use). :evict_idle degrades to a soft cap — allow the new pool, surface
     # the breach via :cap_unmet. :raise fails the admission so the caller sheds
     # load. See docs/designs/pool-admission-control.md.
-    def apply_overflow_policy(skipped = nil)
+    def apply_overflow_policy(skipped = nil, in_use_breakdown = nil)
       current = @pool_manager.total_pools
       case @overflow_policy
       when :raise
@@ -208,7 +216,8 @@ module Apartment
       else
         payload = { max_total: @max_total, current: current, unevicted: 1 }
         payload[:skipped] = skipped if skipped
-        Instrumentation.instrument(:cap_unmet, payload)
+        payload[:in_use_breakdown] = in_use_breakdown if in_use_breakdown
+        Instrumentation.instrument_isolated(:cap_unmet, payload)
       end
     end
 
@@ -220,10 +229,10 @@ module Apartment
       evicted = perform_lru_eviction(excess, total)
 
       if evicted < excess
-        Instrumentation.instrument(:cap_unmet,
-                                   max_total: @max_total,
-                                   current: total - evicted,
-                                   unevicted: excess - evicted)
+        Instrumentation.instrument_isolated(:cap_unmet,
+                                            max_total: @max_total,
+                                            current: total - evicted,
+                                            unevicted: excess - evicted)
       end
 
       evicted
@@ -273,6 +282,22 @@ module Apartment
       return :in_use if pool_in_use?(pool)
 
       nil
+    end
+
+    # Which kind of :in_use an admission candidate is, for cap_unmet's
+    # in_use_breakdown. An open transaction outranks a lease: the transaction is
+    # work in flight (or abandoned mid-transaction) whether or not its
+    # connection is still leased, while a lease with no transaction open is what
+    # a fan-out that never releases leaves behind. Called only on a pool that
+    # protection_reason classed :in_use, so it always answers one of the two.
+    # The respond_to? guard matches instrument_skip's.
+    def in_use_kind(pool)
+      return :leased unless pool.respond_to?(:connections)
+
+      in_transaction = pool.connections.any? do |conn|
+        conn.respond_to?(:open_transactions) && conn.open_transactions.positive?
+      end
+      in_transaction ? :open_transaction : :leased
     end
 
     # Instance-side wrapper around the class predicate; kept for callers

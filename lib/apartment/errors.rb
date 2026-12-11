@@ -66,11 +66,13 @@ module Apartment
   class SchemaLoadError < ApartmentError; end
 
   # Raised when a pool-lifecycle API (e.g. {Apartment.reset_tenant_pools!})
-  # is invoked while Rails' transactional fixtures own one or more tenant
-  # pools. Discarding a pinned pool mid-fixture-tx leaves the next example's
-  # fixture-setup snapshot without those pools; the recreated pool has a
-  # fresh object identity that never enrols in the rollback. Test-env-scoped
-  # — production callers are unaffected.
+  # is invoked while a tenant pool is pinned (+ConnectionPool#pin_connection!+).
+  # Rails' transactional fixtures pin pools, and so can a test cleaner (a
+  # DatabaseCleaner strategy that pins each writing pool); the guard reads the
+  # pin, not who took it, so the message names both. Discarding a pinned pool
+  # mid-test leaves the next example's fixture-setup snapshot without it; the
+  # recreated pool has a fresh object identity that never enrols in the
+  # rollback. Test-env-scoped; production callers are unaffected.
   #
   # See docs/testing.md for the consumer-facing opt-out recipe and
   # docs/designs/fixture-pool-lifecycle.md for the failure-class design.
@@ -86,10 +88,15 @@ module Apartment
 
     def default_message
       pool_clause = @pool_key ? "pool '#{@pool_key}'" : 'a tenant pool'
-      "reset_tenant_pools! called while #{pool_clause} is pinned by " \
-        'transactional fixtures. To cycle pools mid-suite, disable ' \
-        'transactional fixtures for this test (use_transactional_tests = false) ' \
-        'and clean up by deletion. See docs/testing.md.'
+      "reset_tenant_pools! called while #{pool_clause} is pinned (by Rails' " \
+        'transactional fixtures, or by a test cleaner that pins connections ' \
+        "with pin_connection!). Discarding a pinned pool breaks the test's rollback, " \
+        'so call reset_tenant_pools! after the pin is released: after the ' \
+        "cleaner's clean step, or outside transactional fixtures " \
+        '(use_transactional_tests = false, cleaning up by deletion). ' \
+        'A pin left by an earlier example whose cleaner never ran its clean step ' \
+        'is never released; fix that example instead. ' \
+        'See docs/testing.md, "Pool lifecycle in tests".'
     end
   end
 
@@ -151,6 +158,43 @@ module Apartment
           'require_default_tenant! needs a configured Apartment.config.default_tenant; ' \
           'none is set. A pinned keyspace requires an explicitly named default tenant.'
       )
+    end
+  end
+
+  # Raised by Apartment::Tenant.switch, switch!, reset and with_default_tenant
+  # when a :switch callback stops the change of tenant: it halts the chain (a
+  # :before callback that throws :abort, an :around callback that does not
+  # yield), or leaves another tenant current (an :after callback that calls
+  # switch! or resets Apartment::Current). The caller's block does not run: it
+  # would otherwise run under the wrong tenant. When a callback changed the
+  # tenant, +current+ is the tenant it left in place and +changed?+ is true; the
+  # previous tenant has been restored by the time this reaches the caller.
+  class TenantSwitchHalted < ApartmentError
+    NOT_CHANGED = Object.new.freeze
+    private_constant :NOT_CHANGED
+
+    attr_reader :tenant, :current
+
+    def initialize(tenant = nil, current: NOT_CHANGED)
+      @tenant = tenant
+      @changed = !current.equal?(NOT_CHANGED)
+      @current = @changed ? current : nil
+      super(@changed ? changed_message : halted_message)
+    end
+
+    def changed?
+      @changed
+    end
+
+    private
+
+    def halted_message
+      "A :switch callback halted the switch to tenant '#{@tenant}'; the tenant did not change."
+    end
+
+    def changed_message
+      shown = @current.nil? ? 'no tenant' : "tenant '#{@current}'"
+      "A :switch callback left #{shown} current instead of tenant '#{@tenant}'; the previous tenant was restored."
     end
   end
 end

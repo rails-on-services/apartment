@@ -150,6 +150,76 @@ RSpec.describe(Apartment) do
     end
   end
 
+  describe '.auto_migrate_tenants?' do
+    around do |example|
+      original = ENV.fetch('APARTMENT_AUTO_MIGRATE_TENANTS', nil)
+      example.run
+    ensure
+      ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = original
+    end
+
+    def configure_with(auto_migrate_tenants:, env: nil)
+      ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = env
+      described_class.configure do |config|
+        config.tenant_strategy = :schema
+        config.tenants_provider = -> { [] }
+        config.auto_migrate_tenants = auto_migrate_tenants
+      end
+    end
+
+    it 'answers config.auto_migrate_tenants when the environment variable is unset' do
+      configure_with(auto_migrate_tenants: false)
+      expect(described_class.auto_migrate_tenants?).to(be(false))
+
+      configure_with(auto_migrate_tenants: true)
+      expect(described_class.auto_migrate_tenants?).to(be(true))
+    end
+
+    it 'lets the environment variable turn it off over the config' do
+      configure_with(auto_migrate_tenants: true, env: 'false')
+      expect(described_class.auto_migrate_tenants?).to(be(false))
+    end
+
+    it 'lets the environment variable turn it on over the config' do
+      configure_with(auto_migrate_tenants: false, env: 'true')
+      expect(described_class.auto_migrate_tenants?).to(be(true))
+    end
+
+    it 'defers to the config when the environment variable is blank' do
+      configure_with(auto_migrate_tenants: false, env: '  ')
+      expect(described_class.auto_migrate_tenants?).to(be(false))
+    end
+
+    { ' FALSE ' => false, '0' => false, 'True' => true, '1' => true }.each do |value, answer|
+      it "reads #{value.inspect} as #{answer}" do
+        configure_with(auto_migrate_tenants: !answer, env: value)
+        expect(described_class.auto_migrate_tenants?).to(be(answer))
+      end
+    end
+
+    # A hook that asks must not skip work the operator meant to run, or run work they turned off
+    it 'raises on any other value, whatever the config says' do
+      configure_with(auto_migrate_tenants: false, env: 'nope')
+      expect { described_class.auto_migrate_tenants? }
+        .to(raise_error(Apartment::ConfigurationError, /APARTMENT_AUTO_MIGRATE_TENANTS.*"nope"/))
+    end
+
+    it 'reads the environment variable on every call' do
+      configure_with(auto_migrate_tenants: true)
+      expect(described_class.auto_migrate_tenants?).to(be(true))
+
+      ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = '0'
+      expect(described_class.auto_migrate_tenants?).to(be(false))
+    end
+
+    it 'raises ConfigurationError when not configured' do
+      described_class.clear_config
+      ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = 'true'
+      expect { described_class.auto_migrate_tenants? }
+        .to(raise_error(Apartment::ConfigurationError, /not configured/))
+    end
+  end
+
   describe '.clear_config' do
     it 'resets the adapter' do
       described_class.configure do |config|
@@ -672,7 +742,7 @@ RSpec.describe(Apartment) do
   # shared_pinned_connection? — the adapter this build has not finished producing. That
   # recursed to SystemStackError on the first tenant switch of any process that had not
   # already built the adapter.
-  describe '.default_connection_db_config (private)' do
+  describe '.default_connection_db_config' do
     let(:db_config) { double('db_config', adapter: 'postgresql', configuration_hash: { adapter: 'postgresql' }) }
 
     before do
@@ -690,7 +760,7 @@ RSpec.describe(Apartment) do
       end
       Apartment::Current.tenant = 'acme'
 
-      described_class.send(:default_connection_db_config)
+      described_class.default_connection_db_config
 
       expect(observed).to(be_nil)
       expect(Apartment::Current.tenant).to(eq('acme'))

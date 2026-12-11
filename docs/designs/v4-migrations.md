@@ -10,7 +10,7 @@ This spec covers the Migrator, schema dumper patch, schema cache generation, and
 - Fix Rails 8.1 `public.` prefix regression in `schema.rb` dumps
 - Support both `schema.rb` and `structure.sql` as schema formats
 - Provide schema cache generation (single canonical or per-tenant)
-- Wire into `db:migrate:DBNAME` for zero-config defaults while keeping `apartment:migrate` for full control
+- Wire into `db:migrate`, `db:migrate:DBNAME`, and `db:prepare` for zero-config defaults while keeping `apartment:migrate` for full control
 
 ## Context & Motivation
 
@@ -38,11 +38,17 @@ Process-based parallelism (`fork`) is dropped from the design:
 Rails' advisory lock for migrations uses a single database-scoped lock ID. Per-schema advisory locks (incorporating `current_schema` into the lock ID) were proposed in [rails/rails#43500](https://github.com/rails/rails/pull/43500) but rejected by Rails core. The reasons apply to Apartment:
 
 1. **Incomplete guarantee.** Advisory locks scoped to a schema don't protect against cross-schema DDL. A migration that references `public.shared_table` is not covered by a lock on `acme`. The lock's scope doesn't match the operation's scope (matthewd, Rails core).
-2. **Operational concern, not a locking concern.** Duplicate Migrator invocations are prevented by deploy pipeline serialization (e.g., CodePipeline), not by in-process locks.
+2. **Operational concern, not a locking concern.** Duplicate Migrator invocations are prevented by deploy pipeline serialization (e.g., CodePipeline), not by in-process locks. *(Revised for the pass as a whole; see "One pass at a time" below. It still holds for per-schema locks.)*
 3. **Recoverable failure mode.** If two processes do race, `PG::UniqueViolation` on DDL is a clear error, not silent data corruption.
 4. **False confidence.** Users who see "advisory lock acquired" may assume full isolation, when they don't have it.
 
-The v4 Migrator disables advisory locks during parallel migration and documents the operational requirement: only one Migrator should run at a time per database. The `schema_migrations` table serves as the last-resort idempotency check.
+The v4 Migrator disables Rails' advisory lock on tenant connections, since it is database-wide and would serialize parallel tenant migration, and per-schema locks stay rejected for the reasons above.
+
+**One pass at a time.** Reason 2 assumed a deploy pipeline serializes Migrator runs. Rails 8.1's generated `bin/docker-entrypoint` runs `db:prepare` on every container boot, so several processes reaching the tenant pass at once is a framework default rather than an operator mistake. The Migrator therefore takes one lock per primary database around the pass (`Apartment::MigrationLock`), the way Rails' `Migrator#with_advisory_lock` guards the primary: a non-blocking try that raises `ActiveRecord::ConcurrentMigrationError` on contention, under its own lock id so it never contends with Rails' lock on the primary.
+
+The lock is taken lazily, by the first context (primary or tenant) that has pending work or a version target, so a pass that finds nothing pending never takes it. An eager lock would fail every concurrent boot of a deploy with nothing to migrate. It lives on its own connection, because the first context with work can be on any Migrator thread and a pooled connection belongs to the thread that checked it out. That connection is built from the primary's config, read with the tenant unset, so under database-per-tenant the lock is the primary's even when `migrate_one` is called inside `Tenant.switch`. A full pass touches the primary first, so the primary is the database every pass shares.
+
+Its scope is cooperating Apartment Migrator runs against one primary database. It answers reason 1 only within that scope: it does nothing about DDL from other writers. It is absent where advisory locks are unavailable (SQLite, `advisory_locks: false` for transaction-mode poolers), so reason 4's warning still applies. One migration process per database remains the deployment recommendation, and the `schema_migrations` table remains the last-resort idempotency check.
 
 See: [rails-on-services/apartment#298](https://github.com/rails-on-services/apartment/issues/298), [rails/rails#43500](https://github.com/rails/rails/pull/43500#issuecomment-2447817077)
 
@@ -70,10 +76,12 @@ Migrator#run
   │     Uses AR::Base.connection_pool directly (default connection)
   │     Checks for pending migrations; skips if up-to-date
   │     Aborts entire run on failure (tenants are never touched)
+  │     Takes the pass lock first when it has work (see "One pass at a time")
   ├── Phase 2: Migrate tenants (parallel or sequential)
   │     ├── Resolve tenants from tenants_provider
   │     ├── For each tenant:
   │     │     ├── Tenant.switch(tenant) — ConnectionHandling patch routes AR::Base to tenant's pool
+  │     │     ├── Skip if up to date; otherwise take the pass lock (once per run)
   │     │     ├── Disable advisory locks on leased connection
   │     │     ├── AR::Base.connection_pool.migration_context.migrate
   │     │     ├── Record Result (success/failure + timing)
@@ -149,7 +157,7 @@ MigrationRun = Data.define(
 end
 ```
 
-**Reporting:** `MigrationRun#summary` returns a formatted string for logging. The Migrator emits `ActiveSupport::Notifications` events (`migrate_tenant.apartment`) per tenant, following v4's `verb.namespace` convention (e.g., `switch.apartment`, `create.apartment`).
+**Reporting:** `MigrationRun#summary` returns a formatted string for logging. The Migrator emits `ActiveSupport::Notifications` events (`migrate_tenant.apartment`) per tenant, following v4's `verb.namespace` convention (e.g., `create.apartment`, `evict.apartment`).
 
 **Failure handling:** A failed tenant does not halt the run. All tenants are attempted. The caller inspects `migration_run.success?` and decides the response (raise, log, alert).
 
@@ -208,9 +216,9 @@ Schema cache generation is opt-in. The Migrator does not generate caches by defa
 
 1. **Thor CLI** (primary, most options): `apartment migrate --threads 8 --db-config db_manager` — Phase 6 deliverable, not implemented in Phase 4
 2. **`apartment:migrate` rake** (thin wrapper): delegates to Migrator with config defaults, supports `VERSION=` env var
-3. **`db:migrate:DBNAME` enhancement** (Rails-native hook): when Apartment is loaded, enhances the task to also run `apartment:migrate` after the base migration
+3. **`db:migrate`, `db:migrate:DBNAME`, and `db:prepare` enhancement** (Rails-native hook): when Apartment is loaded, enhances them to also run `apartment:migrate` after the base task
 
-Thor commands are the canonical interface (Phase 6). Rake tasks are convenience wrappers. The `db:migrate:DBNAME` hook provides zero-config defaults.
+Thor commands are the canonical interface (Phase 6). Rake tasks are convenience wrappers. The `db:migrate` hook provides zero-config defaults.
 
 ### Rake tasks (Phase 4)
 
@@ -222,11 +230,19 @@ apartment:rollback[2]                   # rollback 2 steps (matches existing v4.
 
 These delegate to the Migrator. The existing v4.rake tasks are updated to wire through the Migrator instead of direct adapter calls. The rake task checks `ActiveRecord.dump_schema_after_migration` before invoking the Migrator's schema dump phase (the module-level accessor, not the removed `ActiveRecord::Base` method; see [ros-apartment#342](https://github.com/rails-on-services/apartment/pull/342)).
 
-### `db:migrate:DBNAME` enhancement
+### `db:migrate`, `db:migrate:DBNAME`, and `db:prepare` enhancement
 
-When Apartment is loaded, the Railtie enhances `db:migrate:primary` (or whatever the primary database config is named) to also invoke `apartment:migrate`. This provides Rails-native compatibility without requiring users to know about Apartment's task namespace.
+When Apartment is configured, the Railtie enhances `db:migrate`, the primary database's `db:migrate:DBNAME`, and `db:prepare` to also invoke `apartment:migrate`. This provides Rails-native compatibility without requiring users to know about Apartment's task namespace.
 
-The enhancement must not interfere with other database configs (e.g., `db:migrate:ddl_workspace`).
+Both are needed. Rails defines `db:migrate:DBNAME` only when the environment has more than one database, so a single-database app has `db:migrate` alone. The primary is the config named `primary`, or else the first one (Rails' own rule), so it can be named anything. The names are read from `database.yml` through `ActiveRecord::Tasks::DatabaseTasks.setup_initial_database_yaml`, the source `databases.rake` defines the tasks from: `rake_tasks` blocks run before `ActiveRecord::Base.configurations` is loaded. Rake invokes `apartment:migrate` once per process, so running both tasks migrates the tenants once. An app that loads the gem without calling `Apartment.configure` gets no tenant pass.
+
+`db:prepare` needs its own hook because it migrates through `DatabaseTasks.prepare_all` and never invokes `db:migrate`, and Rails' generated `bin/setup` and `bin/docker-entrypoint` both call it. Three decisions are specific to it:
+
+- **A new database.** When the database does not exist and a schema file does, `prepare_all` loads the schema and runs the seeds instead of migrating. The pass runs anyway: it runs after the seeds, which may have created the tenants `tenants_provider` returns, and on a database with no tenants it finds nothing to do.
+- **`VERSION`.** Under `db:prepare`, `VERSION` runs only the one pending migration it names (`db_configs_with_versions` drops every other version) and never reverts. `apartment:migrate VERSION` moves the primary and every tenant to that version in either direction, so no value passed on matches, and `VERSION=0` would revert everything `db:prepare` left alone. The hook skips the pass on any non-empty `VERSION` and prints a line saying so; a stray value, such as an app version exported as `VERSION`, is then visible rather than silently applied to tenants. A forward-only tenant mode was considered and deferred: it needs a Migrator mode, per-context `VERSION` validation so a stray value does not fail every boot, and a contract for rake's once-per-process invoke, all for a combination Rails does not document.
+- **Every boot.** `bin/docker-entrypoint` runs `db:prepare` on every container start, so the pass runs concurrently by default. The pass lock ("One pass at a time" above) makes that safe for cooperating Apartment migrators, and a pass with nothing pending takes no lock. Running `apartment:migrate` once in a release step, with `APARTMENT_AUTO_MIGRATE_TENANTS=false` on the app containers, stays the recommendation.
+
+The enhancement must not interfere with other database configs (e.g., `db:migrate:ddl_workspace`). Only the tasks that migrate the primary are hooked: `db:rollback` and `db:seed` are not (`apartment:rollback` takes its own step argument, and hooking `db:seed` would reseed every tenant whenever the primary is seeded).
 
 **Idempotency:** If `db:migrate:primary` triggers `apartment:migrate`, and the user then runs `apartment:migrate` directly, the Migrator checks for pending migrations per tenant. Tenants already up-to-date return `:skipped`. Phase 1 (primary database migration) also checks for pending migrations before executing. Running the Migrator twice is safe and fast.
 
@@ -261,7 +277,7 @@ end
 
 ## PendingMigrationError
 
-Development-only runtime check. When a tenant's connection pool is created and the tenant has pending migrations, raise `Apartment::PendingMigrationError`. Gated behind `Rails.env.local?` (covers development and test). In production, migrations should have already run in the deploy pipeline.
+Development-only runtime check. When a tenant's connection pool is created and the tenant has pending migrations, raise `Apartment::PendingMigrationError`. Gated behind `Rails.env.local?` (covers development and test). In production, migrations should have already run in the deploy pipeline. A tenant whose container does not exist is not reported as pending, although Rails' `needs_migration?` reads its missing `schema_migrations` as "nothing has run": the check confirms the container with the adapter's `tenant_container_exists?` before raising, so the first query fails with the engine's error as it does in production, and the elevator's fail-safe can answer 404 (#524). SQLite is the exception: connecting creates the missing tenant's file, so the container exists by the time the check runs, and the empty file is reported as pending.
 
 Deferred to Phase 5 (runtime concern, not a Migrator concern). Requires adding `Apartment::PendingMigrationError` to `errors.rb` in that phase.
 
@@ -288,7 +304,7 @@ Against PostgreSQL (schema-based) and SQLite (file-based):
 - Partial failure: one tenant has broken migration, others succeed, verify `MigrationRun` reflects both
 - Schema dump: run Migrator, verify `schema.rb` has no `public.` prefix; verify `structure.sql` is clean
 - Idempotency: run Migrator twice, second run returns all `:skipped` results
-- Version targeting: `VERSION=` env var passed through to `context.migrate`
+- Version targeting: `VERSION=` env var, read through Rails' `DatabaseTasks.check_target_version` and `target_version` (empty is latest, `0` is zero, malformed raises), passed through to `context.migrate`. The `db:migrate` hook skips the tenant pass for `VERSION=0`, and the `db:prepare` hook for any `VERSION`.
 
 **Deferred to Phase 5:**
 - RBAC flow: `migration_db_config: :db_manager`, verify DDL runs with elevated credentials, runtime pools use `app_user` (PostgreSQL only)
@@ -307,7 +323,7 @@ lib/apartment/
 ├── schema_dumper_patch.rb   # NEW — Rails 8.1 public. prefix stripping
 ├── config.rb                # MODIFY — new config keys
 ├── tasks/v4.rake            # MODIFY — wire through Migrator
-├── railtie.rb               # MODIFY — db:migrate:DBNAME enhancement hook
+├── railtie.rb               # MODIFY — db:migrate, db:migrate:DBNAME, and db:prepare enhancement hooks
 
 spec/unit/
 ├── migrator_spec.rb         # NEW

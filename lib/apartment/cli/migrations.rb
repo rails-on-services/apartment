@@ -111,9 +111,13 @@ module Apartment
         Apartment::Migrator.with_migration_role(&)
       end
 
+      # VERSION as Rails reads it: empty means latest, 0 means zero, and a malformed value raises
+      # before anything migrates. A bare to_i would read a typo as zero and revert every tenant.
       def resolve_version
-        v = options[:version] || ENV['VERSION']&.to_i
-        v&.zero? ? nil : v
+        return options[:version] if options[:version]
+
+        ActiveRecord::Tasks::DatabaseTasks.check_target_version
+        ActiveRecord::Tasks::DatabaseTasks.target_version
       end
 
       def trigger_schema_dump

@@ -165,6 +165,31 @@ module Apartment # rubocop:disable Metrics/ModuleLength
       @config.excluded_models
     end
 
+    AUTO_MIGRATE_TENANTS_ENV = 'APARTMENT_AUTO_MIGRATE_TENANTS'
+
+    # Whether db:migrate and db:prepare also migrate the tenants: APARTMENT_AUTO_MIGRATE_TENANTS
+    # when it is set, else config.auto_migrate_tenants. The Railtie's hook reads it, and an app's own
+    # hooks can read it to honour the same switch. It answers the setting, not which tasks
+    # Apartment hooks, and an explicit apartment:migrate runs whatever it says.
+    #
+    # Re-reads the variable on every call. Raises ConfigurationError when Apartment is not
+    # configured, and on a value the variable cannot hold rather than guessing: false would
+    # skip work the operator meant to run, and the config would run work they turned off.
+    def auto_migrate_tenants?
+      auto_migrate_tenants_setting.first
+    end
+
+    # @api private
+    # [auto_migrate_tenants?, the setting that answered], for the Railtie's skip message.
+    def auto_migrate_tenants_setting
+      raise(ConfigurationError, 'Apartment not configured. Call Apartment.configure first.') unless config
+
+      from_env = auto_migrate_tenants_from_env
+      return [from_env, "#{AUTO_MIGRATE_TENANTS_ENV}=#{ENV.fetch(AUTO_MIGRATE_TENANTS_ENV).strip}"] unless from_env.nil?
+
+      [config.auto_migrate_tenants, "config.auto_migrate_tenants = #{config.auto_migrate_tenants}"]
+    end
+
     def process_pinned_model(klass)
       unless adapter
         warn "[Apartment] Cannot process pinned model #{klass.name || klass.inspect}: " \
@@ -376,6 +401,34 @@ module Apartment # rubocop:disable Metrics/ModuleLength
       @pool_manager&.clear
     end
 
+    # @api private
+    # The DEFAULT connection's db_config, resolved with the tenant unset. Two callers:
+    # the adapter build (below) and Migrator's pass lock, which must lock the primary's
+    # database even when called inside a tenant, since under database-per-tenant a
+    # tenant's config names the tenant's database.
+    #
+    # Unsetting it is what breaks a circle, not a precaution: connection_db_config is
+    # connection_pool.db_config, connection_pool goes through
+    # Patches::ConnectionHandling, and that patch asks Apartment.adapter for
+    # shared_pinned_connection?. Reading this under a live tenant therefore re-enters
+    # the very build it is part of, and @adapter is not assigned until the build
+    # returns, so it recursed until SystemStackError.
+    #
+    # The circle was reachable, not theoretical. configure clears @adapter and
+    # activate! does not rebuild it, so any process whose FIRST Apartment operation is
+    # a tenant switch — a job worker, a rake task, rails runner — took it. The request
+    # path escaped by accident: Elevators::Generic resolves the adapter per request
+    # before it switches, filling the memo while no tenant is current.
+    #
+    # The default connection is also the right answer. Which engine the app runs on is
+    # a property of the app rather than of whichever tenant happens to be current, and
+    # a tenant's config is derived from the default one anyway.
+    def default_connection_db_config
+      Apartment::Current.set(tenant: nil) do
+        ActiveRecord::Base.connection_db_config
+      end
+    end
+
     private
 
     # The ActiveRecord half of a discard: deregister the shard (which disconnects the
@@ -402,6 +455,19 @@ module Apartment # rubocop:disable Metrics/ModuleLength
       )
     rescue StandardError => e
       warn "[Apartment] Failed to deregister AR pool for #{pool_key}: #{e.class}: #{e.message}"
+    end
+
+    # nil when unset or blank; true or false from true/false/1/0 in any case; raises otherwise.
+    def auto_migrate_tenants_from_env
+      raw = ENV.fetch(AUTO_MIGRATE_TENANTS_ENV, '').strip
+      return if raw.empty?
+
+      case raw.downcase
+      when 'true', '1' then true
+      when 'false', '0' then false
+      else
+        raise(ConfigurationError, "#{AUTO_MIGRATE_TENANTS_ENV} must be true, false, 1, or 0, got: #{raw.inspect}")
+      end
     end
 
     # Double-checked locking: the common path (already built) skips the mutex;
@@ -448,9 +514,10 @@ module Apartment # rubocop:disable Metrics/ModuleLength
       @adapter = nil
     end
 
-    # Refuse to discard tenant pools while Rails' transactional fixtures own
-    # them. The recreated pool would have a fresh object identity that the
-    # fixture transaction never enrolled, causing silent test pollution.
+    # Refuse to discard tenant pools while a test owns them: Rails'
+    # transactional fixtures, or a cleaner that pins connections. The
+    # recreated pool would have a fresh object identity that the test's
+    # transaction never enrolled, causing silent test pollution.
     # Test-env-scoped via +Rails.env.test?+ so production keeps the existing
     # semantics; reuses the same +@pinned_connection+ primitive the reaper
     # already reads. See docs/designs/fixture-pool-lifecycle.md.
@@ -517,30 +584,6 @@ module Apartment # rubocop:disable Metrics/ModuleLength
 
     def detect_database_adapter
       default_connection_db_config.adapter
-    end
-
-    # The DEFAULT connection's db_config, resolved with the tenant unset.
-    #
-    # Unsetting it is what breaks a circle, not a precaution: connection_db_config is
-    # connection_pool.db_config, connection_pool goes through
-    # Patches::ConnectionHandling, and that patch asks Apartment.adapter for
-    # shared_pinned_connection?. Reading this under a live tenant therefore re-enters
-    # the very build it is part of, and @adapter is not assigned until the build
-    # returns, so it recursed until SystemStackError.
-    #
-    # The circle was reachable, not theoretical. configure clears @adapter and
-    # activate! does not rebuild it, so any process whose FIRST Apartment operation is
-    # a tenant switch — a job worker, a rake task, rails runner — took it. The request
-    # path escaped by accident: Elevators::Generic resolves the adapter per request
-    # before it switches, filling the memo while no tenant is current.
-    #
-    # The default connection is also the right answer. Which engine the app runs on is
-    # a property of the app rather than of whichever tenant happens to be current, and
-    # a tenant's config is derived from the default one anyway.
-    def default_connection_db_config
-      Apartment::Current.set(tenant: nil) do
-        ActiveRecord::Base.connection_db_config
-      end
     end
   end
 end

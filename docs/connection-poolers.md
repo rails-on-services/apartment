@@ -31,17 +31,18 @@ which configurations are safe, and which pooler to choose.
 | No pooler | Safe |
 | PgBouncer, `session` mode | **Safe** — works on every PostgreSQL version |
 | PgBouncer, `transaction` mode, **PG 18+**, `track_extra_parameters` includes `search_path` | **Safe and genuinely multiplexed** — the recommended pooling setup |
-| PgBouncer, `transaction` mode, PG 18+, default settings | **UNSAFE — silent cross-tenant reads** |
+| PgBouncer **1.26+**, `transaction` mode, PG 18+, default settings | **Safe and genuinely multiplexed** — 1.26 tracks `search_path` by default |
+| PgBouncer 1.25 or older, `transaction` mode, PG 18+, default settings | **UNSAFE — silent cross-tenant reads** |
 | PgBouncer, `transaction` mode, **PG ≤ 17** | **UNSAFE — cannot be made safe by any configuration** |
 | RDS Proxy (PostgreSQL) | Safe, but **reduces no connections** — Rails pins it with or without Apartment |
 | Database-per-tenant (`:database_name`) | Not affected — no `search_path` involved |
 
+> [!WARNING]
+> **The two safe `transaction`-mode rows exclude tenants whose names differ only in letter case**, such as `acme-east` and `Acme-East`. Through PgBouncer 1.26.1, the latest release as of November 2026, such a pair can read each other's data. See [Tenant names that differ only in case](#tenant-names-that-differ-only-in-case).
+
 ## Choosing a pooler
 
-**Want transaction-level multiplexing?** PgBouncer on **PostgreSQL 18+** with
-`track_extra_parameters = IntervalStyle,search_path`. This is the only configuration that
-actually multiplexes a schema-per-tenant Rails app, and it needs **no changes to Apartment or
-your application** — just the PgBouncer setting.
+**Want transaction-level multiplexing?** PgBouncer on **PostgreSQL 18+**, tracking `search_path`. PgBouncer 1.26 and newer track it by default; set `track_extra_parameters = IntervalStyle,search_path` anyway, so the configuration stays safe on any environment still running an older PgBouncer. This is the only setup that actually multiplexes a schema-per-tenant Rails app, and it needs **no changes to Apartment or your application**. Check first that no two tenant names [differ only in case](#tenant-names-that-differ-only-in-case).
 
 **On PostgreSQL ≤ 17?** Use PgBouncer in `session` mode, or upgrade PostgreSQL. Transaction
 mode cannot be made safe below PG 18 — see [the version floor](#the-postgresql-18-requirement).
@@ -116,6 +117,8 @@ Point the app at PgBouncer and set the two lines above.
 Keep `IntervalStyle` in the list — it is PgBouncer's default, and Rails sets it on every
 connection.
 
+**PgBouncer 1.26 and newer track `search_path` without this setting.** PgBouncer 1.26.0 (September 2026) tracks every parameter the server reports, so an unconfigured 1.26 in front of PostgreSQL 18 already isolates tenants; this gem's CI asserts it on every build. Keep the line in your config anyway. It changes nothing on 1.26, and it is what keeps an environment on PgBouncer 1.25 or older safe.
+
 #### The PostgreSQL 18 requirement
 
 **This requires PostgreSQL 18 or newer, and the requirement is not negotiable.** PgBouncer can
@@ -139,11 +142,26 @@ c.parameter_status('search_path')
 > Citus 12+ backports the same server-side reporting, so `track_extra_parameters` also works on
 > a Citus 12+ cluster running an older PostgreSQL.
 
+#### Tenant names that differ only in case
+
+**Through PgBouncer 1.26.1, two tenants whose names are equal ignoring letter case can read each other's data in `transaction` mode.** PgBouncer compares tracked values case-insensitively, so when a backend moves from tenant `acme-east` to tenant `Acme-East` it treats the `search_path` as unchanged and skips the `SET` ([pgbouncer#1644](https://github.com/pgbouncer/pgbouncer/issues/1644)). This affects the explicit `track_extra_parameters` setting on every PgBouncer version, as well as 1.26's default tracking. The fix, [pgbouncer#1651](https://github.com/pgbouncer/pgbouncer/pull/1651), was merged in October 2026 and is not yet in a release.
+
+Find any such pair with:
+
+```sql
+SELECT lower(nspname) AS folded, array_agg(nspname) AS schemas
+FROM pg_namespace
+GROUP BY lower(nspname)
+HAVING count(*) > 1;
+```
+
+Until a PgBouncer release includes the fix, rename one tenant of each pair.
+
 ### `transaction` mode on PostgreSQL ≤ 17
 
 **Not supported. No configuration makes this safe**, and no change Apartment could make on its
 side would fix it — the server simply does not tell the pooler what the `search_path` is. Use
-`session` mode, or upgrade to PostgreSQL 18.
+`session` mode, or upgrade to PostgreSQL 18. PgBouncer 1.26's default tracking does not change this, because it can only follow a `search_path` the server reports.
 
 ## RDS Proxy — not a pooling solution for Rails
 
@@ -249,10 +267,8 @@ Two notes on making the test meaningful:
 
 ## Background
 
-The full empirical result — the matrix across PostgreSQL 16/18, PgBouncer 1.25, and both the
+The original empirical result — the matrix across PostgreSQL 16/18, PgBouncer 1.25, and both the
 `SET` and libpq `options` paths, with `pg_backend_pid()` used to prove genuine multiplexing —
-is in [`docs/designs/w4-pgbouncer-libpq-spike.md`](designs/w4-pgbouncer-libpq-spike.md). It
-also records why setting `search_path` via the libpq `options` parameter is **not** the fix it
-appears to be: PgBouncer rejects the `options` startup packet outright
-(`FATAL: unsupported startup parameter in options: search_path`) unless you have already
-applied the `track_extra_parameters` setting that makes `options` unnecessary.
+is in [`docs/designs/w4-pgbouncer-libpq-spike.md`](designs/w4-pgbouncer-libpq-spike.md). CI re-measures the `SET` path on every build, on PostgreSQL 16 and 18, against whichever PgBouncer the PostgreSQL apt repository ships (1.26.1 as of November 2026); [`spec/integration/v4/pgbouncer_spec.rb`](../spec/integration/v4/pgbouncer_spec.rb) holds the expectations, the case-only collision included.
+
+The spike also records why setting `search_path` via the libpq `options` parameter is **not** the fix it appears to be. PgBouncer 1.25 and older reject the `options` startup packet outright (`FATAL: unsupported startup parameter in options: search_path`) unless you have already applied the `track_extra_parameters` setting that makes `options` unnecessary. PgBouncer 1.26 accepts it, which still adds nothing: on PostgreSQL 18 the `SET` Rails already issues is tracked too.

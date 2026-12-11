@@ -50,17 +50,21 @@ RSpec.describe(Apartment::Elevators::Header) do
     end
   end
 
+  # Stands in for Tenant.switch_and_hold: runs the block in place and returns
+  # its value with a no-op release.
+  def hold_in_place = ->(_tenant, &blk) { [blk.call, -> {}] }
+
   describe '#call' do
     it 'switches tenant when header is present' do
       elevator = described_class.new(inner_app)
-      expect(Apartment::Tenant).to(receive(:switch).with('acme').and_yield)
+      expect(Apartment::Tenant).to(receive(:switch_and_hold).with('acme', &hold_in_place))
 
       elevator.call(env_with_header('X-Tenant-Id', 'acme'))
     end
 
     it 'does not switch when header is absent' do
       elevator = described_class.new(inner_app)
-      expect(Apartment::Tenant).not_to(receive(:switch))
+      expect(Apartment::Tenant).not_to(receive(:switch_and_hold))
 
       elevator.call(Rack::MockRequest.env_for('http://example.com/'))
     end

@@ -120,6 +120,17 @@ module Apartment
         false
       end
 
+      # Whether pinned models get a table name qualified with
+      # pinned_table_qualifier. A separate question from which pool they use:
+      # SQL that a tenant model generates (a join, a subquery built from
+      # table_name) runs on the tenant's connection on either path, so where the
+      # default tenant's tables are reachable from there, the name has to point
+      # at them. Defaults to the shared path, where qualification is the only
+      # routing; PostgresqlSchemaAdapter qualifies on both.
+      def qualify_pinned_tables?
+        shared_pinned_connection?
+      end
+
       # Whether +conn+ sits in an aborted-transaction state that every subsequent
       # statement will fail against until the transaction ends. PostgreSQL is the
       # only supported engine with such a state (PQTRANS_INERROR); MySQL fails the
@@ -152,6 +163,16 @@ module Apartment
         !tenant_container_exists?(tenant)
       end
 
+      # Authoritative check that the tenant's container exists, asked over
+      # +connection+ or, by default, the default tenant's connection. Pass one
+      # during pool resolution, where ActiveRecord::Base.connection would
+      # re-enter the pool being built. A probe that cannot answer reports true,
+      # so no caller treats an infrastructure failure as a missing tenant.
+      # Base: assume it exists, so an unimplemented adapter never evicts a live tenant.
+      def tenant_container_exists?(_tenant, connection: nil) # rubocop:disable Lint/UnusedMethodArgument
+        true
+      end
+
       # The statements Privileges.standard should execute for ctx.phase, or [] when
       # this engine needs none in that phase. A pure function of its inputs: build,
       # do not execute, so the SQL is unit-testable without a database.
@@ -177,10 +198,10 @@ module Apartment
 
       # The namespace that makes the default tenant's tables reachable from any
       # tenant connection — a schema (PostgreSQL) or a database (MySQL).
-      # Subclasses must implement when shared_pinned_connection? returns true.
+      # Subclasses must implement when qualify_pinned_tables? returns true.
       def pinned_table_qualifier
         raise(NotImplementedError,
-              "#{self.class}#pinned_table_qualifier must be implemented when shared_pinned_connection? is true")
+              "#{self.class}#pinned_table_qualifier must be implemented when qualify_pinned_tables? is true")
       end
 
       # Qualify a pinned model's table_name so it targets the default tenant's
@@ -392,8 +413,9 @@ module Apartment
         base.respond_to?(:apartment_pinned?) && base.apartment_pinned?
       end
 
-      # Process all pinned models. When shared_pinned_connection? is true, qualifies
-      # table names for shared pool routing. Otherwise, establishes separate connections.
+      # Process all pinned models: a separate connection unless
+      # shared_pinned_connection?, a qualified table name when
+      # qualify_pinned_tables? (see process_pinned_model).
       def process_pinned_models
         return if Apartment.pinned_models.empty?
 
@@ -488,10 +510,13 @@ module Apartment
       # Process a single pinned model. Called by process_pinned_models (batch)
       # and by Apartment::Model.pin_tenant (when activated? is true).
       #
-      # When shared_pinned_connection? is true, qualifies the table name so
-      # the model uses the tenant's pool (preserving transactional integrity).
-      # Otherwise, establishes a separate connection pool (required when
-      # cross-database queries are impossible).
+      # When shared_pinned_connection? is false, establishes a separate
+      # connection pool (required when cross-database queries are impossible,
+      # or chosen with force_separate_pinned_pool so pinned writes stay out of
+      # tenant transactions); otherwise the model uses the tenant's pool,
+      # preserving transactional integrity. Independently, when
+      # qualify_pinned_tables? is true, qualifies the table name so SQL built
+      # from it reaches the default tenant's table from a tenant connection.
       def process_pinned_model(klass)
         # Ensure the concern is included — models registered via the
         # excluded_models shim may not have it yet. Uses apartment_mark_pinned!
@@ -511,10 +536,10 @@ module Apartment
         # them. Mark processed with a nil path so teardown skips it too.
         return klass.apartment_mark_processed! if inherits_pinned_table?(klass)
 
-        if shared_pinned_connection?
+        establish_pinned_connections(klass) unless shared_pinned_connection?
+        if qualify_pinned_tables?
           qualify_pinned_table_name(klass)
         else
-          klass.establish_connection(pinned_model_config)
           klass.apartment_mark_processed!
         end
       end
@@ -588,12 +613,6 @@ module Apartment
       # Base: never, so the default adapter classifies nothing.
       def container_error?(_error)
         false
-      end
-
-      # Authoritative check that the tenant's container exists. Base: assume it
-      # does, so an unimplemented adapter never evicts a live tenant.
-      def tenant_container_exists?(_tenant)
-        true
       end
 
       # ConnectionHandling wraps non-Apartment errors raised during pool
@@ -769,13 +788,82 @@ module Apartment
         config.merge('pool' => size)
       end
 
-      # Connection config for pinned models on the separate-pool path.
+      # Separate-pool path. The model gets a pool of its own for every role its
+      # inherited connection has a pool for: the writing role, and others such as
+      # the :reading role of an app that routes reads with connects_to. Rails
+      # looks a model's pool up by role, so without the others a pinned read
+      # inside connected_to(role: :reading) raised
+      # ActiveRecord::ConnectionNotDefined. Each one is built from that role's
+      # own config, pinned to the default tenant. The writing role keeps the
+      # adapter's base config, which describes the primary, unless the model's
+      # connection belongs to a class other than ActiveRecord::Base: a base class
+      # that connects_to another database. Building it from the base config
+      # regardless sent such a model's writes to the primary, the shape the README
+      # recommends pinning. ApplicationRecord's own connects_to registers under
+      # ActiveRecord::Base, so the common shape keeps the base config. See
+      # pinned_writing_config for an owner with no writing pool to inherit.
+      #
+      # The writing pool goes through klass.establish_connection, which also
+      # makes the model its own connection owner, and is registered under the
+      # writing role explicitly, not the current one: in development a model is
+      # loaded lazily, possibly inside the connected_to(role: :reading) block
+      # Rails opens for a GET, and :reading would then get the writing config.
+      def establish_pinned_connections(klass)
+        writing_role = ActiveRecord.writing_role
+        owner = klass.connection_specification_name
+        inherited = inherited_role_pools(owner, writing_role)
+
+        writing_config = pinned_writing_config(klass, owner, inherited.delete(writing_role))
+        ActiveRecord::Base.connected_to(role: writing_role) { klass.establish_connection(writing_config) }
+
+        inherited.compact.each do |role, pool|
+          ActiveRecord::Base.connection_handler.establish_connection(
+            pinned_db_config(pool.db_config), owner_name: klass, role: role, shard: ActiveRecord::Base.default_shard
+          )
+        end
+      end
+
+      # The adapter's base config when +owner+ is ActiveRecord::Base, else the
+      # config of +owner+'s writing pool. An owner with no writing pool on the
+      # default shard (connects_to with only a reading role, or shards: with no
+      # default:) leaves nothing to inherit, so the model keeps the base config, as
+      # before this was inherited, and the warning says so: unpinned, Rails would
+      # route that model elsewhere or raise.
+      def pinned_writing_config(klass, owner, writing_pool)
+        return pinned_model_config if owner == ActiveRecord::Base.name
+        return pinned_db_config(writing_pool.db_config) if writing_pool
+
+        warn("[Apartment] #{klass.name} is pinned under #{owner}, which has no writing connection on the " \
+             "default shard, so its writes go to the primary database. Give #{owner} a writing connection " \
+             'on the default shard if they belong elsewhere.')
+        pinned_model_config
+      end
+
+      # The pool +owner+ (a connection_specification_name) has for the writing role
+      # and every other role the handler has a pool for; nil where it has none.
+      # Read before any pinned pool is established, while the model still
+      # resolves through its base.
+      def inherited_role_pools(owner, writing_role)
+        handler = ActiveRecord::Base.connection_handler
+        roles = [writing_role, *handler.connection_pool_list(:all).map(&:role)].uniq
+        roles.index_with { |role| handler.retrieve_connection_pool(owner, role: role, shard: ActiveRecord::Base.default_shard) }
+      end
+
+      # +db_config+ (an inherited pool's) with the connection pinned to the default
+      # tenant, keeping its environment and database name.
+      def pinned_db_config(db_config)
+        ActiveRecord::DatabaseConfigurations::HashConfig.new(
+          db_config.env_name, db_config.name, pinned_model_config(db_config.configuration_hash.transform_keys(&:to_s))
+        )
+      end
+
+      # Connection config for pinned models on the separate-pool path, built
+      # from +config+ (the adapter's base config, or another role's).
       # For schema strategy, pins schema_search_path to the default tenant
       # (plus persistent schemas) so the connection resolves tables and FK
       # constraints in the correct schema.
-      # For database strategies, returns base_config unchanged.
-      def pinned_model_config
-        config = base_config
+      # For database strategies, returns the config unchanged.
+      def pinned_model_config(config = base_config)
         return config unless Apartment.config.tenant_strategy == :schema
 
         persistent = Apartment.config.postgres_config&.persistent_schemas || []

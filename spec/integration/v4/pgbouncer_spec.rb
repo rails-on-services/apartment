@@ -8,7 +8,7 @@ require 'spec_helper'
 # transaction mode against one PostgreSQL:
 #
 #   PGBOUNCER_SAFE_PORT   — track_extra_parameters = IntervalStyle,search_path
-#   PGBOUNCER_UNSAFE_PORT — PgBouncer defaults (IntervalStyle only)
+#   PGBOUNCER_UNSAFE_PORT — PgBouncer defaults (since 1.26 these track search_path too)
 #
 # Both run default_pool_size=1, forcing every client onto ONE backend. That is the
 # whole point: without a shared backend there is nothing to cross, and a green test
@@ -17,16 +17,20 @@ require 'spec_helper'
 #
 # What the expectations encode (full matrix: docs/designs/w4-pgbouncer-libpq-spike.md):
 #
-#   PG >= 18, safe config    -> ISOLATED, and genuinely multiplexed
-#   PG >= 18, default config -> LEAKS
-#   PG <= 17, either config  -> LEAKS  (the version floor: search_path is not reported
-#                                       to clients before PG 18, so PgBouncer cannot
-#                                       track it and the safe config is inert)
+#   PG >= 18, safe config                       -> ISOLATED, and genuinely multiplexed
+#   PG >= 18, default config, PgBouncer >= 1.26 -> ISOLATED (search_path tracked by default)
+#   PG >= 18, default config, PgBouncer <= 1.25 -> LEAKS
+#   PG <= 17, either config                     -> LEAKS  (the version floor: search_path is
+#                                                          not reported to clients before
+#                                                          PG 18, so PgBouncer cannot track
+#                                                          it and the safe config is inert)
+#   PG >= 18, tracked, names differ only in case -> LEAKS  (pgbouncer#1644, see below)
 #
 # We deliberately assert the LEAKING cases too. They are not decoration: if PostgreSQL
-# or PgBouncer changes this underneath us — say PG 17 backports the reporting, or a new
-# PgBouncer tracks search_path by default — these expectations fail, and we correct the
-# docs instead of letting them rot into a lie about tenant isolation.
+# or PgBouncer changes this underneath us, these expectations fail, and we correct the
+# docs instead of letting them rot into a lie about tenant isolation. It has fired once:
+# PgBouncer 1.26.0 began tracking search_path by default (pgbouncer#1580), which is why
+# the default-config expectation now depends on the PgBouncer version.
 #
 # The spec issues `SET search_path TO "<tenant>"` on a raw pg connection. That is
 # byte-for-byte what Rails does when establishing a connection for an Apartment tenant
@@ -40,6 +44,16 @@ module PgBouncerSpec
   TENANT_B = 'pgb_tenant_b'
   ROW_A = 'AAA-tenant-a'
   ROW_B = 'BBB-tenant-b'
+  PAIR = [[TENANT_A, ROW_A], [TENANT_B, ROW_B]].freeze
+
+  # Two valid Apartment tenant names that are equal ignoring case. The hyphen makes
+  # PostgreSQL quote both in the search_path it reports, so the reported values also
+  # differ only in case. (A pair like `acme`/`Acme` does not collide: PostgreSQL
+  # reports the all-lowercase name unquoted.)
+  CASE_ONLY_PAIR = [%w[pgb-Case CCC-upper], %w[pgb-case ccc-lower]].freeze
+
+  # The release that started tracking search_path by default (pgbouncer#1580).
+  DEFAULT_TRACKING_SINCE = Gem::Version.new('1.26.0')
 
   module_function
 
@@ -91,16 +105,29 @@ module PgBouncerSpec
     conn&.close
   end
 
+  # PgBouncer reports its own version as a ParameterStatus from 1.26.0 on
+  # (pgbouncer#1490), so nil here means an older PgBouncer. A port that is not a
+  # PgBouncer at all also reads nil, but then the clients never share a backend and
+  # the `shared_backend` assertion fails first.
+  def pgbouncer_version(port)
+    conn = PG.connect(**base_params, port: port)
+    reported = conn.parameter_status('pgbouncer.version')
+    reported && Gem::Version.new(reported)
+  ensure
+    conn&.close
+  end
+
   # Two tenants, one pooler, forced onto one backend. Reports what actually happened
   # rather than asserting inline, so each example can state its own expectation.
-  def observe(port)
-    conn_a = pooled_connect(port, TENANT_A)
-    conn_b = pooled_connect(port, TENANT_B)
+  def observe(port, pair = PAIR)
+    (tenant_a, row_a), (tenant_b, row_b) = pair
+    conn_a = pooled_connect(port, tenant_a)
+    conn_b = pooled_connect(port, tenant_b)
     correct = []
     pids = []
 
     3.times do
-      [[conn_a, ROW_A], [conn_b, ROW_B]].each do |conn, expected|
+      [[conn_a, row_a], [conn_b, row_b]].each do |conn, expected|
         result = conn.exec('SELECT owner, pg_backend_pid() FROM widgets')
         correct << (result.getvalue(0, 0) == expected)
         pids << result.getvalue(0, 1)
@@ -124,8 +151,8 @@ RSpec.describe('PgBouncer transaction-mode tenant isolation', :pgbouncer,
     # created on purpose: a search_path miss must fail or read the wrong tenant, never
     # quietly resolve to a shared table.
     conn = PgBouncerSpec.direct_connect
-    [[PgBouncerSpec::TENANT_A, PgBouncerSpec::ROW_A],
-     [PgBouncerSpec::TENANT_B, PgBouncerSpec::ROW_B]].each do |schema, owner|
+    (PgBouncerSpec::PAIR + PgBouncerSpec::CASE_ONLY_PAIR).each do |name, owner|
+      schema = conn.quote_ident(name)
       conn.exec("DROP SCHEMA IF EXISTS #{schema} CASCADE")
       conn.exec("CREATE SCHEMA #{schema}")
       conn.exec("CREATE TABLE #{schema}.widgets (id int primary key, owner text)")
@@ -138,6 +165,10 @@ RSpec.describe('PgBouncer transaction-mode tenant isolation', :pgbouncer,
   let(:safe_port) { ENV.fetch('PGBOUNCER_SAFE_PORT') }
   let(:unsafe_port) { ENV.fetch('PGBOUNCER_UNSAFE_PORT') }
   let(:server_major) { PgBouncerSpec.server_major }
+  let(:default_config_tracks_search_path) do
+    version = PgBouncerSpec.pgbouncer_version(unsafe_port)
+    server_major >= 18 && !version.nil? && version >= PgBouncerSpec::DEFAULT_TRACKING_SINCE
+  end
 
   describe 'the mechanism PgBouncer depends on' do
     # PgBouncer can only track a parameter the server REPORTS back to the client.
@@ -184,12 +215,43 @@ RSpec.describe('PgBouncer transaction-mode tenant isolation', :pgbouncer,
     end
   end
 
-  describe 'default config (PgBouncer does not track search_path)' do
-    it 'LEAKS across tenants on every PostgreSQL version' do
+  describe 'default config (no track_extra_parameters)' do
+    it 'isolates tenants on PG 18+ with PgBouncer 1.26+, which tracks search_path by default' do
+      skip('PG <= 17 or PgBouncer <= 1.25 — see the leak example below') unless default_config_tracks_search_path
+
+      result = PgBouncerSpec.observe(unsafe_port)
+
+      expect(result[:shared_backend]).to(be(true),
+                                         'clients never shared a backend — this test proved nothing')
+      expect(result[:isolated]).to(be(true))
+    end
+
+    it 'LEAKS on PG <= 17, and on PgBouncer <= 1.25 at any PostgreSQL version' do
+      skip('PG 18+ with PgBouncer 1.26+ — see the example above') if default_config_tracks_search_path
+
       result = PgBouncerSpec.observe(unsafe_port)
 
       expect(result[:shared_backend]).to(be(true))
       expect(result[:isolated]).to(be(false))
+    end
+  end
+
+  # PgBouncer compares tracked values case-insensitively, so moving a backend from
+  # "pgb-case" to "pgb-Case" skips the SET and the second client reads the first one's
+  # schema (pgbouncer#1644). Present since tracking existed; fixed on master by
+  # pgbouncer#1651, unreleased as of 1.26.1. docs/connection-poolers.md carries the
+  # caveat, and this example is its tripwire.
+  describe 'tenant names that differ only in case' do
+    it 'LEAKS wherever search_path is tracked (PG 18+), until a PgBouncer release ships pgbouncer#1651' do
+      skip('PG <= 17 — nothing is tracked, so every pair leaks; see the examples above') if server_major < 18
+
+      result = PgBouncerSpec.observe(safe_port, PgBouncerSpec::CASE_ONLY_PAIR)
+
+      expect(result[:shared_backend]).to(be(true))
+      expect(result[:isolated]).to(be(false),
+                                   'case-only tenant names were isolated: this PgBouncer has the ' \
+                                   'pgbouncer#1651 fix. Gate this example on that version and ' \
+                                   'update the case caveat in docs/connection-poolers.md.')
     end
   end
 end

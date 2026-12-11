@@ -607,6 +607,28 @@ RSpec.describe(Apartment::PoolReaper) do
       expect(pool_manager.stats[:total_pools]).to(be < 2)
     end
 
+    # evict fires after the pool is gone. When a raising subscriber propagated,
+    # the scan's per-candidate rescue swallowed it after the eviction had
+    # happened and moved on to the next candidate, so one admission evicted
+    # every idle pool instead of the one it needed (and skipped on_evict).
+    it 'evicts only what it needs when an evict subscriber raises' do
+      allow(Apartment::Instrumentation).to(receive(:warn))
+      ActiveSupport::Notifications.subscribe('evict.apartment') { raise('subscriber blew up') }
+      pool_manager.fetch_or_create('old') { 'pool_old' }
+      stamp('old', 300)
+      pool_manager.fetch_or_create('recent') { 'pool_recent' }
+      stamp('recent', 10)
+
+      reaper.admit!('incoming')
+
+      expect(pool_manager.tracked?('recent')).to(be(true))
+      expect(pool_manager.tracked?('old')).to(be(false))
+      expect(disconnect_calls).to(eq(['old']))
+      expect(Apartment::Instrumentation).to(have_received(:warn).with(/evict\.apartment subscriber raised/))
+    ensure
+      ActiveSupport::Notifications.unsubscribe('evict.apartment')
+    end
+
     it 'drains prior overflow until strictly below the cap' do
       4.times do |i|
         pool_manager.fetch_or_create("t#{i}") { "p#{i}" }
@@ -672,6 +694,18 @@ RSpec.describe(Apartment::PoolReaper) do
         ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
       end
 
+      # :evict_idle allows the breach; a raising subscriber must not turn the
+      # soft cap into a failed admission for the request that hit it.
+      it 'with :evict_idle still admits when a cap_unmet subscriber raises' do
+        allow(Apartment::Instrumentation).to(receive(:warn))
+        ActiveSupport::Notifications.subscribe('cap_unmet.apartment') { raise('subscriber blew up') }
+
+        expect { reaper.admit!('incoming') }.not_to(raise_error)
+        expect(Apartment::Instrumentation).to(have_received(:warn).with(/cap_unmet\.apartment subscriber raised/))
+      ensure
+        ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
+      end
+
       # The admission scan walks every pool on every cold create. Emitting a
       # per-candidate skip_evict there makes the pass O(n^2) in events: a
       # measured 477-pool breach produced ~218k of them. The aggregate
@@ -723,6 +757,65 @@ RSpec.describe(Apartment::PoolReaper) do
         ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
       end
 
+      # in_use covers two different situations: a connection leased to a thread
+      # with no transaction open (the fan-out lease leak docs/observability.md
+      # describes), and a transaction still open (work in flight, or abandoned
+      # mid-transaction). The breakdown separates them beside the tally, so the
+      # tally's buckets still sum to current. A transaction counts as
+      # open_transaction whether or not its connection is still leased.
+      it 'breaks in_use down into leased-only and open-transaction pools' do
+        pool_manager.fetch_or_create('tx_leased') { in_use_pool(leased: true, open_tx: 1) }
+        pool_manager.fetch_or_create('tx_unleased') { in_use_pool(leased: false, open_tx: 2) }
+        stamp('tx_leased', 400)
+        stamp('tx_unleased', 500)
+
+        events = Concurrent::Array.new
+        ActiveSupport::Notifications.subscribe('cap_unmet.apartment') { |e| events << e }
+
+        reaper.admit!('incoming')
+
+        payload = events.last.payload
+        expect(payload[:skipped]).to(eq({ pinned: 0, in_use: 4, default: 0 }))
+        expect(payload[:in_use_breakdown]).to(eq({ leased: 2, open_transaction: 2 }))
+        expect(payload[:skipped].values.sum).to(eq(payload[:current]))
+      ensure
+        ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
+      end
+
+      # A pool torn down between the protection check and the classification: its
+      # connections answer once (leased, so protection_reason says :in_use) and
+      # raise after. The per-candidate rescue drops it from the scan, so it must
+      # drop out of both tallies. Counting it in skipped[:in_use] before
+      # classifying left in_use_breakdown one short of in_use.
+      it 'keeps in_use_breakdown summing to in_use when classifying a candidate raises' do
+        conn = Object.new
+        conn.define_singleton_method(:in_use?) { true }
+        conn.define_singleton_method(:open_transactions) { 0 }
+        reads = 0
+        torn = Object.new
+        torn.define_singleton_method(:connections) do
+          reads += 1
+          raise('pool torn down') if reads > 1
+
+          [conn]
+        end
+        pool_manager.fetch_or_create('torn_c') { torn }
+        stamp('torn_c', 400)
+
+        events = Concurrent::Array.new
+        ActiveSupport::Notifications.subscribe('cap_unmet.apartment') { |e| events << e }
+        allow(reaper).to(receive(:warn))
+
+        reaper.admit!('incoming')
+
+        payload = events.last.payload
+        expect(payload[:in_use_breakdown].values.sum).to(eq(payload[:skipped][:in_use]))
+        expect(payload[:skipped]).to(eq({ pinned: 0, in_use: 2, default: 0 }))
+        expect(reaper).to(have_received(:warn).with(/torn_c.*pool torn down/))
+      ensure
+        ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
+      end
+
       # Pins the reset. `skipped ||= {}` (accumulating across passes) leaves
       # every other example in this file green, so without this one the
       # semantics are free to drift. Accumulating would count each protected
@@ -743,6 +836,7 @@ RSpec.describe(Apartment::PoolReaper) do
         reaper.admit!('incoming')
 
         expect(events.last.payload[:skipped]).to(eq({ pinned: 0, in_use: 2, default: 0 }))
+        expect(events.last.payload[:in_use_breakdown]).to(eq({ leased: 2, open_transaction: 0 }))
       ensure
         ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
       end

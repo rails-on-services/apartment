@@ -69,6 +69,47 @@ rspec-rails runs the reset (`before_setup`) inside a *group-level* `around` hook
 
 **The rule: establish tenant context in `before(:each)`, on every example.**
 
+### Inside Rails' executor
+
+The same reset happens again wherever Rails wraps work in its executor, which clears every `CurrentAttributes` when it starts — after your `before(:each)`:
+
+- **Controller specs** (`ActionController::TestCase`) run each `get`/`post` inside the executor, so the action runs with no tenant. A real request gets its tenant from the elevator, inside the executor; a controller spec has no elevator. Prefer request specs, which go through the elevator, or switch inside the executor:
+
+  ```ruby
+  # spec/support/controller_tenant.rb
+  module ControllerTenant
+    private
+
+    # Reads the example's tenant before the executor resets it, then switches inside.
+    def wrap_execution(&)
+      tenant = Apartment::Current.tenant
+      return super unless tenant
+
+      super { Apartment::Tenant.switch(tenant, &) }
+    end
+  end
+  ActionController::TestCase::Behavior.prepend(ControllerTenant)
+  ```
+
+- **Jobs performed by the block form of `perform_enqueued_jobs`** (`perform_enqueued_jobs { ... }`, or by calling `ActiveJob::Base.execute` directly) run through `ActiveJob::Base.execute`, inside the executor, so the job runs with no tenant even when it was enqueued inside one. `perform_now`, and `perform_enqueued_jobs` without a block, call the job's `perform_now` and keep the example's tenant. In production a job backend's middleware usually carries the tenant (apartment-sidekiq stamps it on the job and switches around `perform`); under the test adapter nothing does. Carry it the same way: add the tenant in `serialize`, keep it in `deserialize`, and switch around `perform_now`. An `around_perform` callback is too late for code that reads the tenant while the job is deserialized (GlobalID arguments are located then).
+
+## A response body that raises under rack-test
+
+The elevator releases a request's tenant when Rack closes the response body (see [why the tenant lasts until the body closes](elevators.md#why-does-the-tenant-last-until-the-body-closes)). A server closes the body even when reading it raises; Puma does so in an `ensure`. rack-test, which request specs and integration tests run on, does not: it leaves reading and closing the body to `Rack::MockResponse`, which closes it only once reading has succeeded (rack-test 2.3, rack 3.2). So when a body raises while it is read, a streamed CSV export failing partway for example, the error reaches the example with the request's tenant still entered, Rails' executor for the request still open, and, with `active_record_log`, the `tenant=` log tag still pushed. Whatever the example does next runs in that tenant.
+
+Put back the tenant the rest of the example needs:
+
+```ruby
+it 'surfaces a failed export' do
+  expect { get '/exports/users.csv' }.to raise_error(ExportError)
+  Apartment::Tenant.reset # rack-test never closed the body, so the elevator never released the tenant
+
+  expect(Export.count).to eq(0)
+end
+```
+
+`reset` returns to the default tenant; `switch!` enters another. Neither completes the executor or removes the log tag; the next request through the stack does both. `ActionDispatch::Executor` completes the run left open before starting its own, which clears every `CurrentAttributes` (`Apartment::Current` included), and `Rails::Rack::Logger` clears the logger's tags as that request finishes. rspec-rails clears `Apartment::Current` before the next example, but not the log tag, which stays on later examples' log lines until another request finishes. With `:switch` callbacks set, the leave callbacks the body's close would have run come later instead: `reset` runs them, as any switch does, and so does a reset of `Apartment::Current` while the tenant is still entered.
+
 ## Cross-pool transaction visibility
 
 v4 uses pool-per-tenant connection routing. Each tenant gets its own connection pool, and a transaction held on one pool's connection is invisible to another pool's connection — even within the same test example.
@@ -113,6 +154,49 @@ end
 ```
 
 Apartment intentionally does not provide a "shared connection across all pools in test mode" option. That would diverge test behavior from production pool semantics in a way that hides real bugs.
+
+### DatabaseCleaner `:transaction` covers one connection
+
+Prefer Rails' `use_transactional_fixtures`: it pins every writing pool, including the ones created during the example, and brings `Apartment::TestFixtures`' per-example pool reset. The class below is for suites that can't switch, for example because they also clean a non-ActiveRecord store through DatabaseCleaner, or mix transaction and truncation strategies per example group.
+
+Rails' transactional fixtures pin **every** writing pool, and pin pools created later in the example as they appear (a `!connection.active_record` subscriber). DatabaseCleaner's `:transaction` strategy opens its transaction on the one connection it leases when the example starts. Under pool-per-tenant, every pool the example reaches afterwards — the tenant's, after a switch, or a pinned model's separate pool — has no transaction, so its writes commit and leak into later examples. DatabaseCleaner suites need the fixtures' behaviour:
+
+```ruby
+# spec/support/pinned_transaction.rb
+class PinnedTransaction < DatabaseCleaner::ActiveRecord::Transaction
+  def start
+    @pinned = []
+    ActiveRecord::Base.connection_handler.connection_pool_list(:writing).each { |pool| pin(pool) }
+    @subscriber = ActiveSupport::Notifications.subscribe('!connection.active_record') do |*, payload|
+      pool = ActiveRecord::Base.connection_handler.retrieve_connection_pool(
+        payload[:connection_name], role: payload[:role], shard: payload[:shard]
+      )
+      pin(pool) if pool
+    end
+  end
+
+  def clean
+    return unless @pinned
+
+    ActiveSupport::Notifications.unsubscribe(@subscriber)
+    @pinned.each(&:unpin_connection!)
+    @pinned = nil
+  end
+
+  private
+
+  def pin(pool)
+    return if @pinned.include?(pool)
+
+    pool.pin_connection!(true)
+    @pinned << pool
+  end
+end
+
+DatabaseCleaner[:active_record].strategy = PinnedTransaction.new
+```
+
+Each pool still has its own transaction, so the cross-pool visibility rule above applies unchanged.
 
 ## Cleaning shared (default) tenant data between specs
 
@@ -212,13 +296,17 @@ The failure-class inventory, rejected alternatives, and ongoing investigation li
 
 ### `Apartment.reset_tenant_pools!` in test env
 
-In `Rails.env.test?`, `Apartment.reset_tenant_pools!` raises `Apartment::FixtureLifecycleViolation` when any tenant pool in `Apartment.pool_manager` is currently pinned by fixtures. Outside test env, semantics are unchanged.
+In `Rails.env.test?`, `Apartment.reset_tenant_pools!` raises `Apartment::FixtureLifecycleViolation` when any tenant pool in `Apartment.pool_manager` is currently pinned: by Rails' transactional fixtures, or by a cleaning strategy that pins connections, such as the [`PinnedTransaction`](#databasecleaner-transaction-covers-one-connection) above. The guard sees the pin, not who took it, so the message names both. Outside test env, semantics are unchanged.
 
 ```text
 Apartment::FixtureLifecycleViolation: reset_tenant_pools! called while pool
-'acme:writing' is pinned by transactional fixtures. To cycle pools mid-suite,
-disable transactional fixtures for this test (use_transactional_tests = false)
-and clean up by deletion. See docs/testing.md.
+'acme:writing' is pinned (by Rails' transactional fixtures, or by a test cleaner
+that pins connections with pin_connection!). Discarding a pinned pool breaks the
+test's rollback, so call reset_tenant_pools! after the pin is released: after
+the cleaner's clean step, or outside transactional fixtures
+(use_transactional_tests = false, cleaning up by deletion). A pin left by an
+earlier example whose cleaner never ran its clean step is never released; fix
+that example instead. See docs/testing.md, "Pool lifecycle in tests".
 ```
 
 The guard fires when a tenant pool already exists in the pool manager AND has been pinned. The common bootstrap path — `Apartment::TestFixtures` calling `reset_tenant_pools!` before `setup_shared_connection_pool` runs, no tenant pools tracked yet — is unaffected. If you hit the violation, the call is happening at the wrong time, not from the wrong place.
@@ -226,8 +314,38 @@ The guard fires when a tenant pool already exists in the pool manager AND has be
 What to do instead, depending on the call site:
 
 - **Cleanup hook in a cross-tenant spec** (the most common cause): the spec needs to cycle pools mid-suite. See ["Cycling pools mid-suite"](#cycling-pools-mid-suite) below for the documented opt-out recipe.
+- **Reset hook in a suite cleaned by a pinning strategy**: the reset runs before the cleaner unpins, most often as an `append_after` under an `around` cleaner. Place it as ["Pools of tenants created inside an example"](#pools-of-tenants-created-inside-an-example) shows.
 - **Suite bootstrap or teardown**: move the call out of any `before(:each)` / `after(:each)` that runs under transactional fixtures. `before(:suite)` and `after(:suite)` are safe; `before(:all)` and `after(:all)` are safe if `use_transactional_tests` is the default (Rails enrols the fixture tx per-example, not per-group).
 - **Production cleanup script that imports Rails**: not a real call site, but if it shows up, ensure the script runs outside `Rails.env.test?` or call the pool-manager's `clear` directly.
+
+### Pools of tenants created inside an example
+
+This applies to suites without Rails' transactional fixtures: under them, `Apartment::TestFixtures` already calls `Apartment.reset_tenant_pools!` before each example.
+
+A tenant created inside an example's transaction (`create(:account)`, a `Tenant.create` under test) is rolled back with it, but the pool its first query built is not: Apartment keeps it, and with the reaper stopped in tests (below) nothing ever removes it. Each holds a connection open, so a large suite that creates tenants climbs towards the database's `max_connections` and fails late with PostgreSQL's `FATAL: sorry, too many clients already`. After the example's cleanup has run, reset the tenant pools.
+
+The reset has to run after the cleaning strategy has unpinned the pools, for the reason [the invariant](#the-invariant) gives; if it runs before the unpin, `reset_tenant_pools!` raises `FixtureLifecycleViolation`. Where it goes depends on how the suite cleans. With `before` and `after` hooks, `append_after` runs it after the hooks declared before it:
+
+```ruby
+RSpec.configure do |config|
+  config.before { DatabaseCleaner.start }
+  config.after { DatabaseCleaner.clean }
+  config.append_after { Apartment.reset_tenant_pools! }
+end
+```
+
+With an `around` hook, every `after` hook, `append_after` included, runs inside `example.run`, before the cleaning block exits and unpins the pools. Reset after `DatabaseCleaner.cleaning` returns instead:
+
+```ruby
+RSpec.configure do |config|
+  config.around do |example|
+    DatabaseCleaner.cleaning { example.run }
+    Apartment.reset_tenant_pools!
+  end
+end
+```
+
+The suite's standing tenants get a new pool on their next query.
 
 ### Pool reaper
 

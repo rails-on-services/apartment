@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'rack'
+require 'rack/mock'
 require_relative 'support'
 
 # Creating a tenant must not trip the pending-migration check.
@@ -96,6 +98,20 @@ RSpec.describe('Tenant create with the pending-migration check enabled', :integr
     end.to(raise_error(Apartment::PendingMigrationError))
   end
 
+  # A quoted CREATE SCHEMA keeps the capitals, as create_tenant does. The existence
+  # probe has to match the name exactly, or this live schema reads as missing and its
+  # pending migrations go unreported.
+  it 'reports pending migrations for a live schema whose name has capitals' do
+    ActiveRecord::Base.connection.execute('CREATE SCHEMA "Pending_Check_Mixed"')
+    created_tenants << 'Pending_Check_Mixed'
+
+    expect do
+      Apartment::Tenant.switch('Pending_Check_Mixed') do
+        ActiveRecord::Base.connection.select_value('SELECT 1')
+      end
+    end.to(raise_error(Apartment::PendingMigrationError))
+  end
+
   # The pool create leaves behind was built under suppression, so it escapes the
   # check for as long as it stays cached. That is deliberate: the check is a
   # development convenience, and a tenant this process created moments ago is the
@@ -111,5 +127,38 @@ RSpec.describe('Tenant create with the pending-migration check enabled', :integr
         ActiveRecord::Base.connection.select_value('SELECT 1')
       end
     end.not_to(raise_error)
+  end
+
+  # A schema that doesn't exist has no schema_migrations, which needs_migration? reads as
+  # "nothing has run". The check must not report that as pending migrations: the first
+  # query fails as it does in production, where the check is off. Never created through
+  # Apartment, as with a tenant another process dropped: create would warm a pool under
+  # suppression, and a warm pool skips the check.
+  context 'when the tenant has no schema' do
+    it 'lets the first query fail as it does in production' do
+      expect do
+        Apartment::Tenant.switch('pending_check_ghost') do
+          ActiveRecord::Base.connection.select_value('SELECT 1 FROM pending_probes')
+        end
+      end.to(raise_error(ActiveRecord::StatementInvalid, /pending_probes/))
+    end
+
+    it 'lets the elevator answer 404 rather than 500' do
+      Apartment.configure do |c|
+        c.tenant_strategy = :schema
+        c.tenants_provider = -> { ['pending_check_ghost'] }
+        c.default_tenant = 'public'
+        c.check_pending_migrations = true
+      end
+      config = V4IntegrationHelper.default_connection_config(tmp_dir: tmp_dir)
+      Apartment.adapter = V4IntegrationHelper.build_adapter(config)
+      Apartment.activate!
+
+      app = ->(_env) { [200, {}, [ActiveRecord::Base.connection.select_value('SELECT 1 FROM pending_probes').to_s]] }
+      elevator = Apartment::Elevators::Generic.new(app, ->(_req) { 'pending_check_ghost' })
+
+      expect { elevator.call(Rack::MockRequest.env_for('http://example.com/')) }
+        .to(raise_error(Apartment::TenantNotFound, /pending_check_ghost/))
+    end
   end
 end

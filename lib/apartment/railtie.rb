@@ -5,12 +5,11 @@ require 'rails'
 module Apartment
   class Railtie < Rails::Railtie
     # After all initializers run: wire up Apartment if configured.
-    config.after_initialize do
+    config.after_initialize do |app|
       next unless Apartment.config
 
       # v4 requires fiber isolation for correct CurrentAttributes propagation.
-      if defined?(ActiveSupport::IsolatedExecutionState) &&
-         ActiveSupport::IsolatedExecutionState.isolation_level == :thread
+      if Apartment::Railtie.thread_isolation_warning?(app)
         warn '[Apartment] WARNING: ActiveSupport isolation_level is :thread. ' \
              'Apartment v4 requires :fiber for correct CurrentAttributes propagation. ' \
              'Set config.active_support.isolation_level = :fiber in your application config.'
@@ -131,19 +130,89 @@ module Apartment
     rake_tasks do
       load File.expand_path('tasks/v4.rake', __dir__)
 
-      # Enhance db:migrate:DBNAME to also run apartment:migrate.
-      # configs_for and task_defined? are pure config/rake lookups — no DB
-      # connection is made, so no rescue is needed.
-      primary_db_name = ActiveRecord::Base.configurations
-        .configs_for(env_name: Rails.env)
-        .find { |c| c.name == 'primary' }
-        &.name || 'primary'
+      Apartment::Railtie.enhance_migrate_tasks!
+    end
 
-      if Rake::Task.task_defined?("db:migrate:#{primary_db_name}")
-        Rake::Task["db:migrate:#{primary_db_name}"].enhance do
-          Rake::Task['apartment:migrate'].invoke if Rake::Task.task_defined?('apartment:migrate')
-        end
+    # Run apartment:migrate after the primary database migrates: after
+    # db:migrate, after db:migrate:NAME for the primary database, and after
+    # db:prepare, which Rails' generated bin/docker-entrypoint and bin/setup call
+    # and which migrates through DatabaseTasks.prepare_all without invoking
+    # db:migrate. The pass runs even when db:prepare loaded a schema into a new
+    # database instead of migrating, because it runs after the seeds, which may
+    # have created tenants.
+    #
+    # Rails defines db:migrate:NAME only when the environment has more than one
+    # database, so a single-database app has db:migrate alone and needs that
+    # hook. The primary is the configuration named "primary" or, failing that,
+    # the first one (Rails' own rule), so a database named anything else is
+    # still found. Rake invokes apartment:migrate once per process, so running
+    # both tasks migrates the tenants once. An app that loads the gem but never
+    # calls Apartment.configure has no tenants to migrate.
+    #
+    # The names come from database.yml, as in Rails' databases.rake, which
+    # defines db:migrate:NAME from the same source: rake_tasks blocks run before
+    # the active_record.initialize_database initializer, so
+    # ActiveRecord::Base.configurations is still empty here. Reading the YAML
+    # makes no DB connection. Class method for testability.
+    #
+    # config.auto_migrate_tenants = false turns the tenant pass off, and
+    # APARTMENT_AUTO_MIGRATE_TENANTS overrides the config for one run in either
+    # direction; Apartment.auto_migrate_tenants? resolves the two. An explicit
+    # apartment:migrate always runs. The prerequisite asks first, so a value the
+    # variable cannot hold raises before the primary database migrates rather
+    # than after.
+    def self.enhance_migrate_tasks!
+      task_names = ['db:migrate', primary_migrate_task_name, 'db:prepare'].compact
+        .select { |name| Rake::Task.task_defined?(name) }
+      return if task_names.empty?
+
+      check = Rake::Task.define_task('apartment:check_auto_migrate_tenants') do
+        Apartment.auto_migrate_tenants? if Apartment.config
       end
+
+      task_names.each do |task_name|
+        Rake::Task[task_name].enhance([check.name]) { migrate_tenants_after(task_name) }
+      end
+    end
+
+    def self.migrate_tenants_after(task_name)
+      return unless Apartment.config
+
+      if (reason = tenant_pass_skip_reason(task_name))
+        puts("[Apartment] #{task_name} did not migrate tenants #{reason}")
+        return
+      end
+
+      Rake::Task['apartment:migrate'].invoke if Rake::Task.task_defined?('apartment:migrate')
+    end
+
+    # Why the hook after task_name leaves the tenants alone, or nil when it migrates them.
+    def self.tenant_pass_skip_reason(task_name)
+      migrate, source = Apartment.auto_migrate_tenants_setting
+      return "(#{source}). Run apartment:migrate to migrate them." unless migrate
+
+      version = ActiveRecord::Tasks::DatabaseTasks.target_version
+
+      # Under db:prepare, VERSION runs only the one pending migration it names, and never reverts.
+      # apartment:migrate VERSION moves the primary and every tenant to that version in either
+      # direction, so no value passed on matches what db:prepare did, and VERSION=0 would revert
+      # everything db:prepare left alone. Any non-empty value, a stray one included, skips the pass.
+      if version && task_name == 'db:prepare'
+        return "(VERSION=#{ENV.fetch('VERSION')}). Unset VERSION and run apartment:migrate to migrate them."
+      end
+
+      # VERSION=0 has just reverted the primary. Passing 0 on would revert the tenants through
+      # tenants_provider, which usually reads a table that revert dropped; reading it as latest, as
+      # this hook once did, migrated the primary straight back up.
+      '(VERSION=0); they keep their current version.' if version&.zero?
+    end
+    private_class_method :tenant_pass_skip_reason
+
+    def self.primary_migrate_task_name
+      databases = ActiveRecord::Tasks::DatabaseTasks.setup_initial_database_yaml
+      configs = ActiveRecord::DatabaseConfigurations.new(databases).configs_for(env_name: Rails.env)
+      primary = configs.find { |c| c.name == 'primary' } || configs.first
+      "db:migrate:#{primary.name}" if primary
     end
 
     # Insert elevator middleware after ActionDispatch::Callbacks.
@@ -162,6 +231,23 @@ module Apartment
       return false unless elevator_class <= Apartment::Elevators::Header
 
       !opts[:trusted]
+    end
+
+    # Whether the app runs ActiveSupport's execution state per thread, which
+    # v4 warns about at boot. Rails applies
+    # config.active_support.isolation_level in an after_initialize hook of its
+    # own, which the active_support.isolation_level initializer registers after
+    # this Railtie's (registered when the gem loads), so
+    # IsolatedExecutionState.isolation_level still reads :thread here in an app
+    # that set :fiber. The app's setting decides; the current level is the
+    # fallback for an app that sets none, since Rails' hook then leaves the
+    # level alone: :thread unless the app assigned IsolatedExecutionState
+    # itself. Class method for testability.
+    def self.thread_isolation_warning?(app)
+      return false unless defined?(ActiveSupport::IsolatedExecutionState)
+
+      level = app.config.active_support.isolation_level || ActiveSupport::IsolatedExecutionState.isolation_level
+      level == :thread
     end
 
     # In test environments the reaper is more liability than asset: suites

@@ -152,7 +152,7 @@ The Railtie auto-inserts elevator middleware after `ActionDispatch::Callbacks` (
 
 See the [Elevators](#elevators) section for available options.
 
-### Migrations
+### Migration Settings
 
 `parallel_migration_threads`: number of threads for parallel tenant migration; 0 for sequential (default: 0).
 
@@ -166,11 +166,13 @@ See the [Elevators](#elevators) section for available options.
 
 `check_pending_migrations`: raise `PendingMigrationError` in local environments when a tenant has unapplied migrations (default: true).
 
+`auto_migrate_tenants`: run `apartment:migrate` after `db:migrate`, the primary database's `db:migrate:NAME`, and `db:prepare` (default: true). It does not govern an explicit `apartment:migrate`, which always runs, or `Tenant.create`. Set it to false when you migrate tenants as a separate step; see [Migrations](#migrations) for the environment variable that overrides it for one run.
+
 ### Advanced
 
 `schema_cache_per_tenant`: load per-tenant schema cache files when establishing tenant pools (default: false).
 
-`active_record_log`: tag Rails log output with the current tenant using `ActiveSupport::TaggedLogging`. Log lines inside a `switch` block are tagged with `tenant=name`; nested switches stack tags (`[tenant=acme] [tenant=widgets]`). Requires `Rails.logger` to respond to `tagged` (default: false).
+`active_record_log`: tag Rails log output with the current tenant using `ActiveSupport::TaggedLogging`. Log lines inside a `switch` block are tagged with `tenant=name`; nested switches stack tags (`[tenant=acme] [tenant=widgets]`). A request's tag lasts until Rack closes the response body, so lines a streamed body logs carry it too. Requires `Rails.logger` to respond to `push_tags` and `pop_tags`, as `ActiveSupport::TaggedLogging` does (default: false).
 
 `sql_query_tags`: add a `tenant` tag to `ActiveRecord::QueryLogs` so SQL queries include a `/* tenant='name' */` comment. Visible in slow query logs, `pg_stat_activity`, and database monitoring tools (default: false).
 
@@ -326,17 +328,69 @@ Apartment::Adapters::AbstractAdapter.set_callback :switch, :before do |adapter|
 end
 ```
 
+`:switch` callbacks run wherever the tenant changes: on entering and on leaving a `switch` block (for a request the elevator switched, on entering before the app is called and on leaving when the server closes the response body), on `switch!` and `reset`, on entering and leaving `with_default_tenant`, and when `Apartment::Current` is reset with a tenant set (the Rails executor does that at the end of every request and job). A `:before` callback sees the tenant being left, an `:after` callback the tenant entered, so an `:after` callback is the place to load per-tenant context such as the current account or time zone, and to clear it when there is no tenant: context kept outside `Apartment::Current` (`Time.zone`, a thread local) would otherwise outlive its tenant. Read the tenant from `Apartment::Current.tenant`, which is `nil` after a reset: `Apartment::Tenant.current` falls back to the default tenant, so it cannot tell leaving every tenant from entering the default one.
+
+```ruby
+Apartment::Adapters::AbstractAdapter.set_callback :switch, :after do |_adapter|
+  if (tenant = Apartment::Current.tenant)
+    Time.zone = Account.find_by(subdomain: tenant)&.time_zone
+  else
+    Time.zone = nil
+  end
+end
+```
+
+A callback that halts the chain (a `:before` callback that throws `:abort`, an `:around` callback that does not yield) stops the switch: `switch`, `switch!`, `reset` and `with_default_tenant` raise `Apartment::TenantSwitchHalted` without running their block, rather than run it under the previous tenant. So does an `:after` callback that leaves another tenant current (one that calls `switch!` or resets `Apartment::Current`): the previous tenant is put back, running the leave callbacks, and the error's `current` names the tenant the callback left. Names compare as strings, so a Symbol tenant is entered as usual. On the way out of a block the previous tenant is restored regardless. If a `:before` callback raises on entering a block, the tenant does not change and the block's exit callbacks do not run; a callback that raises during a reset is reported through `ActiveSupport.error_reporter` and the reset still completes. A switch issues no SQL, so neither do the callbacks unless they query. When no `:switch` callback is set, a switch does not touch the adapter at all.
+
+Customize switching with `:switch` callbacks rather than by wrapping `Apartment::Tenant.switch`: the elevator does not call `switch`, so a wrapper prepended onto it does not run for requests.
+
+Three limits come with running callbacks on every change of tenant:
+
+- Leaving a tenant can't be vetoed. A halt or raise on the way out still restores the previous tenant, but `:after` callbacks that clear context such as `Time.zone` don't run.
+- Callbacks see only changes made through `Apartment::Tenant` or a reset of `Apartment::Current`; assigning `Apartment::Current.tenant` directly skips them. When Rails pushes a fresh `ActiveSupport::ExecutionContext` while a tenant is set (a job performed through the test adapter's `perform_enqueued_jobs`, for one), `Current` is swapped rather than reset, so no callback runs going in or when the outer context comes back.
+- Apartment's own `create`, `seed` and `migrate` switch tenants too, so an `:after` callback that queries tenant tables can run before they exist or are migrated, as in v3. Guard such queries.
+
 ## Migrations
 
 Rake tasks:
 
 - `apartment:create`: create all tenants from `tenants_provider`
-- `apartment:drop`: drop all tenants
+- `apartment:drop[tenant]`: drop one tenant
 - `apartment:migrate`: run pending migrations on all tenants
 - `apartment:seed`: seed all tenants
 - `apartment:rollback`: rollback last migration on all tenants
 
-The Railtie hooks the primary `db:migrate` task (when defined) so that tenant migrations run after the primary database migrates.
+The Railtie hooks `db:migrate`, the primary database's `db:migrate:NAME` in a multi-database app, and `db:prepare`, so that tenant migrations run after the primary database migrates. The primary is the database named `primary`, or else the first one configured. Rails' generated `bin/setup` and `bin/docker-entrypoint` call `db:prepare`. When `db:prepare` creates the database and loads its schema instead of migrating, the tenant pass still runs, after the seeds, which may have created tenants.
+
+To migrate tenants as a separate step instead, turn the hook off with `config.auto_migrate_tenants = false`, or for one run with `APARTMENT_AUTO_MIGRATE_TENANTS`, which overrides the config in either direction:
+
+```bash
+APARTMENT_AUTO_MIGRATE_TENANTS=false bin/rails db:migrate   # databases, no tenants
+bin/rails apartment:migrate                                # then the tenants
+```
+
+The variable accepts `true`, `false`, `1`, or `0` in any case; empty means unset. Any other value raises before the primary database migrates. When the hook is off, the task prints a line saying so and naming which setting turned it off. Neither setting affects an explicit `apartment:migrate`.
+
+Because `bin/docker-entrypoint` runs `db:prepare` on every container boot, each container runs the tenant pass unless you turn it off. To migrate tenants once per deploy, set `APARTMENT_AUTO_MIGRATE_TENANTS=false` on the app containers and run `bin/rails apartment:migrate` in your release step. A release step that inherits the variable from the containers skips the tenants in `db:prepare` and `db:migrate` too, so it has to call `apartment:migrate` itself.
+
+An app whose own tenant hooks should follow the same switch, say seeding tenants after `db:seed` only when they migrate with the database, can ask `Apartment.auto_migrate_tenants?`. It returns the variable's value when set and the config otherwise, re-reading the variable on every call, and raises `Apartment::ConfigurationError` on a value the variable cannot hold or when Apartment is not configured. It answers the setting only; Apartment still hooks just the tasks above. Ask it in a prerequisite, as Apartment's own hook does, so a bad value raises before your task does any work:
+
+```ruby
+# lib/tasks/tenant_seed.rake
+task tenant_pass_check: :environment do
+  Apartment.auto_migrate_tenants? # raises here, before db:seed runs, on a value it cannot read
+end
+
+Rake::Task['db:seed'].enhance([:tenant_pass_check]) do
+  Rake::Task['apartment:seed'].invoke if Apartment.auto_migrate_tenants?
+end
+```
+
+`apartment:migrate` reads `VERSION` as Rails does: empty means latest, `0` means zero, and a malformed value raises before anything migrates. So `db:migrate VERSION=20260101000000` migrates the tenants to the same version as the primary. `db:migrate VERSION=0` is the exception: it reverts the primary and leaves the tenants at their current version, with a line saying so, because `tenants_provider` usually reads a table that revert just dropped.
+
+`db:prepare` with any `VERSION` set leaves the tenants alone, with a line saying so. Under `db:prepare`, `VERSION` runs only the one pending migration it names and never reverts, while `apartment:migrate VERSION` moves the primary and every tenant to that version in either direction, so passing the value on could revert what `db:prepare` left alone. Unset `VERSION` and run `apartment:migrate` to migrate the tenants.
+
+That includes a `VERSION` an earlier task in the same process set in `ENV` and never restored: `db:prepare` then runs at most that one migration on the primary and skips the tenants. A task of your own that sets `ENV['VERSION']` (to call another migrate task, say) should restore it when it finishes.
 
 ### Parallel Migrations
 
@@ -346,7 +400,13 @@ For applications with many schemas:
 config.parallel_migration_threads = 4    # 0 = sequential (default)
 ```
 
-Platform notes: parallel migrations use threads. On macOS, libpq has known fork-safety issues, so threads are preferred over processes. Parallel migrations disable PostgreSQL advisory locks; ensure your migrations are safe to run concurrently.
+Platform notes: parallel migrations use threads. On macOS, libpq has known fork-safety issues, so threads are preferred over processes. Rails' own migration lock is database-wide and would serialize the threads, so tenant connections run with it off; ensure your migrations are safe to run concurrently across tenants. Two processes still cannot migrate at once; see the next section.
+
+### Concurrent migration runs
+
+Apartment runs one migration pass at a time per primary database. A pass that finds pending migrations, in the primary or any tenant, takes an advisory lock on the primary database before it migrates anything. Another process that reaches pending work while the lock is held fails with `ActiveRecord::ConcurrentMigrationError` and migrates nothing, as `db:migrate` does when another process holds Rails' lock. A pass that finds nothing pending takes no lock, so processes booting together with nothing to migrate do not contend.
+
+The lock is a safety net, not a deployment plan: run tenant migrations from one process, in a release step. It covers Apartment's own passes (`apartment:migrate` and the hooked tasks above) against one primary database. It does not cover SQLite, which has no advisory locks; configurations with `advisory_locks: false`, which transaction-mode poolers need; or DDL run by anything other than Apartment.
 
 ## Known Limitations
 
@@ -355,9 +415,7 @@ Platform notes: parallel migrations use threads. On macOS, libpq has known fork-
 > [!WARNING]
 > With the PostgreSQL `:schema` strategy, **PgBouncer in `transaction` pooling mode can
 > silently serve one tenant another tenant's data.** No error is raised — queries return the
-> wrong tenant's rows. It is safe only on **PostgreSQL 18+** with
-> `track_extra_parameters = IntervalStyle,search_path`; on PostgreSQL 17 and older,
-> transaction mode cannot be made safe and you must use `session` mode.
+> wrong tenant's rows. It is safe only on **PostgreSQL 18+** with `search_path` tracked: PgBouncer 1.26 and newer track it by default, and older versions need `track_extra_parameters = IntervalStyle,search_path`. Through PgBouncer 1.26.1, tenants whose names differ only in letter case are unsafe even then. On PostgreSQL 17 and older, transaction mode cannot be made safe and you must use `session` mode.
 
 Tenant isolation under `:schema` rests on `search_path`, which is session-scoped state.
 Transaction-mode pooling hands a different backend to each transaction, so a `search_path`
@@ -365,8 +423,7 @@ set by one client is not guaranteed to be the one in effect for the next query. 
 v3 and v4 alike; v4 reduces the number of `SET search_path` statements to one per connection
 but does not eliminate them, and one is enough.
 
-**Which pooler to use:** PgBouncer on **PostgreSQL 18+** with
-`track_extra_parameters = IntervalStyle,search_path` is the only setup that safely multiplexes
+**Which pooler to use:** PgBouncer on **PostgreSQL 18+** with `search_path` tracked (the default from PgBouncer 1.26; set `track_extra_parameters = IntervalStyle,search_path` to cover older versions) is the only setup that safely multiplexes
 a schema-per-tenant app — and it needs no changes to Apartment or your application. **RDS Proxy
 is safe but reduces no connections**: a Rails app pins on it *with or without Apartment* (three
 unconditional `SET`s in `configure_connection`, plus the extended query protocol even at
@@ -408,7 +465,7 @@ class StreamingController < ApplicationController
 end
 ```
 
-How it works: Apartment prepends `ActionController::Live#process` with a patch that backports [rails/rails#56902](https://github.com/rails/rails/pull/56902) to released Rails versions — it points `Thread.current.active_support_execution_state` at the request fiber's hash for the duration of the request, so Rails' own `share_with` carries all `CurrentAttributes` (apartment's tenant plus any app-defined ones) into the spawned streaming thread. User-spawned threads or fibers *inside* a Live action (`Thread.new`, `Async { }`, raw `Fiber.new`) escape the patch and need explicit `Apartment::Tenant.switch` wrapping. See the [upgrading guide](docs/upgrading-to-v4.md) and [`docs/designs/rails-boundary-tenancy.md`](docs/designs/rails-boundary-tenancy.md).
+How it works: Apartment prepends `ActionController::Live#process` with a patch that backports [rails/rails#56902](https://github.com/rails/rails/pull/56902) to released Rails versions — it points `Thread.current.active_support_execution_state` at the request fiber's hash for the duration of the request, so Rails' own `share_with` carries all `CurrentAttributes` (apartment's tenant plus any app-defined ones) into the spawned streaming thread. The elevator keeps the request's tenant until Rack closes the response body, so a stream's queries after its first write (a `send_stream` CSV export with `find_each`, an SSE loop) still run in the tenant. User-spawned threads or fibers *inside* a Live action (`Thread.new`, `Async { }`, raw `Fiber.new`) escape the patch and need explicit `Apartment::Tenant.switch` wrapping. See the [upgrading guide](docs/upgrading-to-v4.md) and [`docs/designs/rails-boundary-tenancy.md`](docs/designs/rails-boundary-tenancy.md).
 
 ## Background Workers
 
@@ -428,6 +485,8 @@ For automatic tenant propagation:
 
 - [apartment-sidekiq](https://github.com/rails-on-services/apartment-sidekiq)
 - [apartment-activejob](https://github.com/rails-on-services/apartment-activejob)
+
+With this gem's v4 on Rails 8.1, `ros-apartment-activejob` 1.0.1 can lose the tenant: a job performed through the test adapter's `perform_enqueued_jobs` runs with no tenant set. The cause is that the job's tenant is set before Rails starts its executor, so any adapter that calls `ActiveJob::Base.execute` with no executor active is likely affected too. Sidekiq and Solid Queue already run jobs inside the executor and keep the tenant. Where the tenant is lost, until a fixed release, pass the tenant as an argument and switch inside `perform` as above, and load records inside the switch rather than passing them as arguments: Active Job loads record arguments before `perform` runs, so they would load from the default tenant. Jobs on Sidekiq or Solid Queue can keep passing records.
 
 A job that forgets to switch runs in the default tenant — for `Rails.cache` and
 other `Tenant.current`-derived resources that silently contaminate another

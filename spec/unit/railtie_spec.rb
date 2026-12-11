@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'open3'
+require 'rake'
+require 'tmpdir'
 
 # spec_helper.rb deliberately does not load Rails — the gem suite is
 # Rails-free (see spec/support/rails_stub.rb). This spec self-requires
@@ -111,6 +114,105 @@ if railtie_loaded
       end
     end
 
+    describe '.thread_isolation_warning?' do
+      # config.active_support is an OrderedOptions, which answers nil for a setting the app left out.
+      let(:app) do
+        config = ActiveSupport::OrderedOptions.new
+        config.active_support = ActiveSupport::OrderedOptions.new
+        Struct.new(:config).new(config)
+      end
+      let!(:original_level) { ActiveSupport::IsolatedExecutionState.isolation_level }
+
+      after { ActiveSupport::IsolatedExecutionState.isolation_level = original_level }
+
+      it 'is false when the app sets :fiber, although Rails has not applied it yet' do
+        ActiveSupport::IsolatedExecutionState.isolation_level = :thread
+        app.config.active_support.isolation_level = :fiber
+
+        expect(Apartment::Railtie.thread_isolation_warning?(app)).to(be(false))
+      end
+
+      it 'is true when the app sets :thread' do
+        ActiveSupport::IsolatedExecutionState.isolation_level = :fiber
+        app.config.active_support.isolation_level = :thread
+
+        expect(Apartment::Railtie.thread_isolation_warning?(app)).to(be(true))
+      end
+
+      it 'falls back to the current level when the app sets none' do
+        ActiveSupport::IsolatedExecutionState.isolation_level = :thread
+        expect(Apartment::Railtie.thread_isolation_warning?(app)).to(be(true))
+
+        ActiveSupport::IsolatedExecutionState.isolation_level = :fiber
+        expect(Apartment::Railtie.thread_isolation_warning?(app)).to(be(false))
+      end
+    end
+
+    # The examples above call the predicate directly, so they would still pass
+    # if the after_initialize hook read IsolatedExecutionState again. Boot a
+    # real Rails application, where Rails applies the configured level only
+    # after this Railtie's hook has run.
+    describe 'isolation level warning when a Rails application boots' do
+      let(:app_dir) { Dir.mktmpdir('apartment_isolation_app') }
+
+      before do
+        require('sqlite3')
+      rescue LoadError => e
+        skip("sqlite3 unavailable in this bundle: #{e.class}")
+      end
+
+      after { FileUtils.rm_rf(app_dir) }
+
+      def boot(isolation_level)
+        setting = isolation_level ? "config.active_support.isolation_level = #{isolation_level.inspect}" : ''
+        File.write(File.join(app_dir, 'boot.rb'), <<~RUBY)
+          $LOAD_PATH.unshift(#{File.expand_path('../../lib', __dir__).inspect})
+          require 'rails'
+          require 'active_record/railtie'
+          require 'apartment'
+          require 'apartment/railtie'
+
+          class IsolationApp < Rails::Application
+            config.root = __dir__
+            config.eager_load = false
+            config.logger = Logger.new(nil)
+            #{setting}
+            initializer('apartment.test_config', before: :load_config_initializers) do
+              Apartment.configure do |c|
+                c.tenant_strategy = :database_name
+                c.tenants_provider = -> { [] }
+                c.default_tenant = 'default'
+              end
+            end
+          end
+
+          Rails.application.initialize!
+          puts "isolation_level=\#{ActiveSupport::IsolatedExecutionState.isolation_level}"
+        RUBY
+        FileUtils.mkdir_p(File.join(app_dir, 'config'))
+        File.write(File.join(app_dir, 'config/database.yml'),
+                   { 'test' => { 'adapter' => 'sqlite3', 'database' => 'db/test.sqlite3' } }.to_yaml)
+        output, status = Open3.capture2e({ 'RAILS_ENV' => 'test' }, RbConfig.ruby, 'boot.rb', chdir: app_dir)
+        raise("boot failed:\n#{output}") unless status.success?
+
+        output
+      end
+
+      it 'does not warn in an application that sets :fiber' do
+        output = boot(:fiber)
+
+        expect(output).to(include('isolation_level=fiber'))
+        expect(output).not_to(include('isolation_level is :thread'))
+      end
+
+      it 'warns in an application that sets no isolation level' do
+        output = boot(nil)
+
+        expect(output).to(include('isolation_level=thread'))
+        expect(output).to(include('[Apartment] WARNING: ActiveSupport isolation_level is :thread'))
+      end
+    end
+
     # End-to-end coverage of the warning path: the predicate's return value is
     # tested above, but those tests would still pass if the middleware
     # initializer stopped calling the predicate or stopped emitting the
@@ -142,6 +244,428 @@ if railtie_loaded
       it 'does not emit the warning for a non-Header elevator' do
         configure_with(elevator: :subdomain)
         expect { initializer.run(app) }.not_to(output(/Header elevator/).to_stderr)
+      end
+    end
+
+    describe '.enhance_migrate_tasks!' do
+      let(:migrated) { [] }
+      let(:config) { instance_double(Apartment::Config, auto_migrate_tenants: true) }
+
+      around do |example|
+        original_app = Rake.application
+        Rake.application = Rake::Application.new
+        example.run
+      ensure
+        Rake.application = original_app
+      end
+
+      before do
+        allow(Rails).to(receive(:env).and_return(ActiveSupport::StringInquirer.new('test')))
+        allow(Apartment).to(receive(:config).and_return(config))
+        Rake::Task.define_task('apartment:migrate') { migrated << :tenants }
+      end
+
+      # The hook reads the database names from database.yml, as Rails' databases.rake does when it defines
+      # db:migrate:NAME: rake_tasks blocks run before ActiveRecord::Base.configurations is loaded.
+      def stub_databases(*names)
+        databases = names.index_with { |name| { 'adapter' => 'sqlite3', 'database' => "#{name}.sqlite3" } }
+        allow(ActiveRecord::Tasks::DatabaseTasks).to(receive(:setup_initial_database_yaml)
+          .and_return('test' => databases))
+      end
+
+      def define_migrate_tasks(*names)
+        names.each { |name| Rake::Task.define_task(name) { migrated << name } }
+      end
+
+      # Rails defines db:migrate:NAME only for more than one database.
+      it 'hooks db:migrate in a single-database app, whatever the database is named' do
+        stub_databases('db_master')
+        define_migrate_tasks('db:migrate')
+
+        Apartment::Railtie.enhance_migrate_tasks!
+        Rake::Task['db:migrate'].invoke
+
+        expect(migrated).to(eq(['db:migrate', :tenants]))
+      end
+
+      # Rails' generated bin/docker-entrypoint and bin/setup call db:prepare, which migrates through
+      # DatabaseTasks.prepare_all and never invokes db:migrate.
+      it 'hooks db:prepare' do
+        stub_databases('db_master')
+        define_migrate_tasks('db:migrate', 'db:prepare')
+
+        Apartment::Railtie.enhance_migrate_tasks!
+        Rake::Task['db:prepare'].invoke
+
+        expect(migrated).to(eq(['db:prepare', :tenants]))
+      end
+
+      it "hooks the primary database's own task, not the others'" do
+        stub_databases('primary', 'animals')
+        define_migrate_tasks('db:migrate', 'db:migrate:primary', 'db:migrate:animals')
+
+        Apartment::Railtie.enhance_migrate_tasks!
+        Rake::Task['db:migrate:animals'].invoke
+        Rake::Task['db:migrate:primary'].invoke
+
+        expect(migrated).to(eq(['db:migrate:animals', 'db:migrate:primary', :tenants]))
+      end
+
+      it 'takes the first database as the primary when none is named primary' do
+        stub_databases('db_master', 'db_audit')
+        define_migrate_tasks('db:migrate', 'db:migrate:db_master', 'db:migrate:db_audit')
+
+        Apartment::Railtie.enhance_migrate_tasks!
+        Rake::Task['db:migrate:db_audit'].invoke
+        Rake::Task['db:migrate:db_master'].invoke
+
+        expect(migrated).to(eq(['db:migrate:db_audit', 'db:migrate:db_master', :tenants]))
+      end
+
+      it 'migrates the tenants once when db:migrate and the primary task both run' do
+        stub_databases('primary', 'animals')
+        define_migrate_tasks('db:migrate', 'db:migrate:primary', 'db:migrate:animals')
+
+        Apartment::Railtie.enhance_migrate_tasks!
+        Rake::Task['db:migrate'].invoke
+        Rake::Task['db:migrate:primary'].invoke
+
+        expect(migrated.count(:tenants)).to(eq(1))
+      end
+
+      # As in a real `rake` run, where load_tasks comes before the active_record.initialize_database initializer
+      it 'finds the primary while ActiveRecord::Base.configurations is still empty' do
+        stub_databases('primary', 'animals')
+        allow(ActiveRecord::Base).to(receive(:configurations).and_return(ActiveRecord::DatabaseConfigurations.new({})))
+        define_migrate_tasks('db:migrate:primary')
+
+        Apartment::Railtie.enhance_migrate_tasks!
+        Rake::Task['db:migrate:primary'].invoke
+
+        expect(migrated).to(eq(['db:migrate:primary', :tenants]))
+      end
+
+      it 'leaves the tenants alone in an app that never configured Apartment' do
+        stub_databases('db_master')
+        define_migrate_tasks('db:migrate')
+        allow(Apartment).to(receive(:config).and_return(nil))
+
+        Apartment::Railtie.enhance_migrate_tasks!
+
+        expect { Rake::Task['db:migrate'].invoke }.not_to(raise_error)
+        expect(migrated).to(eq(['db:migrate']))
+      end
+
+      it 'hooks nothing that is not defined' do
+        stub_databases
+        Rake.application.clear
+
+        expect { Apartment::Railtie.enhance_migrate_tasks! }.not_to(raise_error)
+        expect(Rake::Task.tasks).to(be_empty)
+      end
+
+      # The stub above returns the YAML, so pin that Rails still has the method the hook reads.
+      it 'reads a method Rails still defines' do
+        expect(ActiveRecord::Tasks::DatabaseTasks).to(respond_to(:setup_initial_database_yaml))
+      end
+
+      describe 'opting out' do
+        around do |example|
+          original = ENV.fetch('APARTMENT_AUTO_MIGRATE_TENANTS', nil)
+          example.run
+        ensure
+          ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = original
+        end
+
+        before do
+          stub_databases('db_master')
+          define_migrate_tasks('db:migrate')
+        end
+
+        def migrate_with(env:, config_value: true)
+          allow(config).to(receive(:auto_migrate_tenants).and_return(config_value))
+          ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = env
+          Apartment::Railtie.enhance_migrate_tasks!
+          Rake::Task['db:migrate'].invoke
+        end
+
+        it 'skips the tenants when config.auto_migrate_tenants is false, and says where that came from' do
+          expect { migrate_with(env: nil, config_value: false) }
+            .to(output(/db:migrate did not migrate tenants \(config\.auto_migrate_tenants = false\).*apartment:migrate/)
+              .to_stdout)
+          expect(migrated).to(eq(['db:migrate']))
+        end
+
+        it 'lets the environment variable turn the tenant pass off over the config' do
+          expect { migrate_with(env: 'false', config_value: true) }
+            .to(output(/\(APARTMENT_AUTO_MIGRATE_TENANTS=false\)/).to_stdout)
+          expect(migrated).to(eq(['db:migrate']))
+        end
+
+        it 'lets the environment variable turn the tenant pass on over the config' do
+          migrate_with(env: 'true', config_value: false)
+          expect(migrated).to(eq(['db:migrate', :tenants]))
+        end
+
+        { ' FALSE ' => false, '0' => false, 'True' => true, '1' => true }.each do |value, runs|
+          it "reads #{value.inspect} as #{runs}" do
+            expect { migrate_with(env: value, config_value: !runs) }
+              .to(output(runs ? '' : /did not migrate tenants/).to_stdout)
+            expect(migrated).to(eq(runs ? ['db:migrate', :tenants] : ['db:migrate']))
+          end
+        end
+
+        it 'defers to the config when the environment variable is empty' do
+          expect { migrate_with(env: '  ', config_value: false) }
+            .to(output(/config\.auto_migrate_tenants/).to_stdout)
+          expect(migrated).to(eq(['db:migrate']))
+        end
+
+        # A typo must not let db:migrate migrate the primary and then fail, or silently do what it did not ask
+        it 'rejects any other value before db:migrate migrates anything' do
+          expect { migrate_with(env: 'no') }
+            .to(raise_error(Apartment::ConfigurationError, /APARTMENT_AUTO_MIGRATE_TENANTS.*"no"/))
+          expect(migrated).to(be_empty)
+        end
+
+        it 'governs db:prepare the same way' do
+          define_migrate_tasks('db:prepare')
+          ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = 'false'
+          Apartment::Railtie.enhance_migrate_tasks!
+
+          expect { Rake::Task['db:prepare'].invoke }
+            .to(output(/db:prepare did not migrate tenants \(APARTMENT_AUTO_MIGRATE_TENANTS=false\)/).to_stdout)
+          expect(migrated).to(eq(['db:prepare']))
+        end
+
+        it 'rejects any other value before db:prepare prepares anything' do
+          define_migrate_tasks('db:prepare')
+          ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = 'no'
+          Apartment::Railtie.enhance_migrate_tasks!
+
+          expect { Rake::Task['db:prepare'].invoke }.to(raise_error(Apartment::ConfigurationError))
+          expect(migrated).to(be_empty)
+        end
+
+        it 'never stops an explicit apartment:migrate' do
+          ENV['APARTMENT_AUTO_MIGRATE_TENANTS'] = 'false'
+          Apartment::Railtie.enhance_migrate_tasks!
+          Rake::Task['apartment:migrate'].invoke
+
+          expect(migrated).to(eq([:tenants]))
+        end
+      end
+
+      describe 'VERSION' do
+        around do |example|
+          original = ENV.fetch('VERSION', nil)
+          example.run
+        ensure
+          ENV['VERSION'] = original
+        end
+
+        before do
+          stub_databases('db_master')
+          define_migrate_tasks('db:migrate', 'db:prepare')
+          Apartment::Railtie.enhance_migrate_tasks!
+        end
+
+        # Under db:prepare, VERSION runs only the one pending migration it names and never reverts.
+        # apartment:migrate VERSION moves the primary and every tenant to that version in either
+        # direction, so passing it on could revert what db:prepare left alone.
+        ['20260101000000', '0', '1.2.3'].each do |version|
+          it "skips the tenants after db:prepare VERSION=#{version}, and says how to migrate them" do
+            ENV['VERSION'] = version
+            line = "db:prepare did not migrate tenants (VERSION=#{version}). Unset VERSION and run apartment:migrate"
+            expect { Rake::Task['db:prepare'].invoke }.to(output(/#{Regexp.escape(line)}/).to_stdout)
+            expect(migrated).to(eq(['db:prepare']))
+          end
+        end
+
+        it 'migrates the tenants after db:prepare with an empty VERSION' do
+          ENV['VERSION'] = ''
+          Rake::Task['db:prepare'].invoke
+          expect(migrated).to(eq(['db:prepare', :tenants]))
+        end
+
+        # Rails has just reverted the primary to zero; migrating the tenants would migrate it straight back up
+        it 'skips the tenants after VERSION=0, and says so' do
+          ENV['VERSION'] = '0'
+          expect { Rake::Task['db:migrate'].invoke }
+            .to(output(/db:migrate did not migrate tenants \(VERSION=0\)/).to_stdout)
+          expect(migrated).to(eq(['db:migrate']))
+        end
+
+        ['', '20260101000000'].each do |version|
+          it "migrates the tenants after VERSION=#{version.inspect}" do
+            ENV['VERSION'] = version
+            Rake::Task['db:migrate'].invoke
+            expect(migrated).to(eq(['db:migrate', :tenants]))
+          end
+        end
+      end
+    end
+
+    # The examples above call enhance_migrate_tasks! on hand-made tasks. These load a real Rails
+    # application's tasks in a child process, so they also fail if the rake_tasks block stops calling
+    # the hook or runs before Rails defines the migrate tasks. The app migrates a SQLite database whose
+    # migration prints a line, and apartment:migrate is replaced with one that prints a line, so the
+    # output shows what ran and in which order. The PG job reruns spec/unit with a bundle that has no
+    # sqlite3; the unit job, on the sqlite3 gemfiles, runs these.
+    describe 'rake db:migrate in a Rails application' do
+      let(:app_dir) { Dir.mktmpdir('apartment_tasks_app') }
+
+      before do
+        require('sqlite3')
+      rescue LoadError => e
+        skip("sqlite3 unavailable in this bundle: #{e.class}")
+      end
+
+      after { FileUtils.rm_rf(app_dir) }
+
+      def write_app(databases, stub_tenant_migrate: true)
+        stub = <<~RUBY
+          Rake::Task['apartment:migrate'].clear_actions
+          Rake::Task['apartment:migrate'].enhance { puts 'tenants migrated' }
+        RUBY
+        write_file('Rakefile', <<~RUBY)
+          $LOAD_PATH.unshift(#{File.expand_path('../../lib', __dir__).inspect})
+          require 'rails'
+          require 'active_record/railtie'
+          require 'apartment'
+          require 'apartment/railtie'
+
+          class TasksApp < Rails::Application
+            config.root = __dir__
+            config.eager_load = false
+            config.logger = Logger.new(nil)
+          end
+
+          Rails.application.load_tasks
+
+          #{stub if stub_tenant_migrate}
+        RUBY
+        write_file('config/environment.rb', 'Rails.application.initialize!')
+        write_file('config/initializers/apartment.rb', <<~RUBY)
+          Apartment.configure do |config|
+            config.tenant_strategy = :database_name
+            config.tenants_provider = -> { [] }
+            config.default_tenant = 'default'
+          end
+        RUBY
+        configs = databases.transform_values { |db| db.merge('adapter' => 'sqlite3') }
+        write_file('config/database.yml', { 'test' => configs }.to_yaml)
+        databases.each do |name, db|
+          write_file(File.join(db.fetch('migrations_paths', 'db/migrate'), '20260101000000_create_marker.rb'), <<~RUBY)
+            class CreateMarker < ActiveRecord::Migration[#{ActiveRecord::Migration.current_version}]
+              def up = puts('#{name} migrated')
+            end
+          RUBY
+        end
+      end
+
+      def write_file(path, content)
+        full_path = File.join(app_dir, path)
+        FileUtils.mkdir_p(File.dirname(full_path))
+        File.write(full_path, content)
+      end
+
+      def run_rake(*tasks, env: {})
+        Open3.capture2e({ 'RAILS_ENV' => 'test' }.merge(env), RbConfig.ruby, Gem.bin_path('rake', 'rake'), *tasks,
+                        chdir: app_dir)
+      end
+
+      def rake(*tasks, env: {})
+        output, status = run_rake(*tasks, env: env)
+        raise("rake #{tasks.join(' ')} failed:\n#{output}") unless status.success?
+
+        output.lines.map(&:chomp).grep(/ migrated\z/)
+      end
+
+      def write_multi_database_app
+        write_app({ 'primary' => { 'database' => 'db/primary.sqlite3' },
+                    'animals' => { 'database' => 'db/animals.sqlite3', 'migrations_paths' => 'db/animals_migrate' } })
+      end
+
+      it 'migrates the tenants after db:migrate in a single-database app' do
+        write_app({ 'db_master' => { 'database' => 'db/master.sqlite3' } })
+
+        expect(rake('db:migrate')).to(eq(['db_master migrated', 'tenants migrated']))
+      end
+
+      it 'migrates the tenants after db:migrate:primary, and not after another database' do
+        write_multi_database_app
+
+        expect(rake('db:migrate:animals')).to(eq(['animals migrated']))
+        expect(rake('db:migrate:primary')).to(eq(['primary migrated', 'tenants migrated']))
+      end
+
+      it 'skips the tenants after db:migrate:primary when APARTMENT_AUTO_MIGRATE_TENANTS is false' do
+        write_multi_database_app
+
+        expect(rake('db:migrate:primary', env: { 'APARTMENT_AUTO_MIGRATE_TENANTS' => 'false' }))
+          .to(eq(['primary migrated']))
+      end
+
+      # The parse runs in a prerequisite, after Rails' own db:load_config has loaded
+      # the app and its Apartment.configure, and before the primary's migration.
+      it 'rejects a bad APARTMENT_AUTO_MIGRATE_TENANTS before db:migrate:primary migrates anything' do
+        write_multi_database_app
+
+        output, status = run_rake('db:migrate:primary', env: { 'APARTMENT_AUTO_MIGRATE_TENANTS' => 'nope' })
+        expect(status.success?).to(be(false))
+        expect(output).to(include('APARTMENT_AUTO_MIGRATE_TENANTS must be true, false, 1, or 0, got: "nope"'))
+        expect(output).not_to(include('primary migrated'))
+      end
+
+      # With no schema file, db:prepare creates the database and runs its migrations.
+      it 'migrates the tenants after db:prepare migrates the primary' do
+        write_app({ 'db_master' => { 'database' => 'db/master.sqlite3' } })
+
+        expect(rake('db:prepare')).to(eq(['db_master migrated', 'tenants migrated']))
+      end
+
+      # With a schema file and no database, db:prepare loads the schema and runs the seeds instead of
+      # migrating. The pass still runs, after the seeds, which may have created tenants.
+      it 'migrates the tenants after db:prepare loads the schema into a new database' do
+        write_app({ 'db_master' => { 'database' => 'db/master.sqlite3' } })
+        rake('db:prepare')
+        expect(File).to(exist(File.join(app_dir, 'db/schema.rb')))
+        FileUtils.rm_f(File.join(app_dir, 'db/master.sqlite3'))
+
+        expect(rake('db:prepare')).to(eq(['tenants migrated']))
+      end
+
+      it 'leaves the tenants alone after db:prepare VERSION=20260101000000, and says so' do
+        write_app({ 'db_master' => { 'database' => 'db/master.sqlite3' } })
+
+        output, status = run_rake('db:prepare', env: { 'VERSION' => '20260101000000' })
+        expect(status.success?).to(be(true))
+        expect(output).to(include('db_master migrated'))
+        expect(output).to(include('db:prepare did not migrate tenants (VERSION=20260101000000)'))
+        expect(output).not_to(include('tenants migrated'))
+      end
+
+      it 'leaves the tenants alone after db:migrate VERSION=0' do
+        write_app({ 'db_master' => { 'database' => 'db/master.sqlite3' } })
+        rake('db:migrate')
+
+        output, status = run_rake('db:migrate', env: { 'VERSION' => '0' })
+        expect(status.success?).to(be(true))
+        expect(output).to(include('db:migrate did not migrate tenants (VERSION=0)'))
+        expect(output).not_to(include('tenants migrated'))
+      end
+
+      # The symptom #521 reported, end to end: with the real apartment:migrate, which reads VERSION
+      # itself, the primary must still be at zero after the hook has run.
+      it 'keeps the primary at zero after db:migrate VERSION=0 with the real apartment:migrate' do
+        write_app({ 'db_master' => { 'database' => 'db/master.sqlite3' } }, stub_tenant_migrate: false)
+        rake('db:migrate')
+        rake('db:migrate', env: { 'VERSION' => '0' })
+
+        output, status = run_rake('db:version')
+        expect(status.success?).to(be(true))
+        expect(output).to(include('Current version: 0'))
       end
     end
 

@@ -51,4 +51,33 @@ RSpec.describe(Apartment::Instrumentation) do
       ActiveSupport::Notifications.unsubscribe('evict.apartment')
     end
   end
+
+  # ActiveSupport::Notifications re-raises a subscriber's error into whoever
+  # instrumented. For an event fired after the state it describes has changed,
+  # that fails unrelated work without undoing anything.
+  describe '.instrument_isolated' do
+    let(:events) { [] }
+
+    before { allow(described_class).to(receive(:warn)) }
+
+    after { ActiveSupport::Notifications.unsubscribe('pool_create.apartment') }
+
+    it 'warns instead of raising, and every other subscriber still gets the event' do
+      ActiveSupport::Notifications.subscribe('pool_create.apartment') { raise('subscriber blew up') }
+      ActiveSupport::Notifications.subscribe('pool_create.apartment') { |event| events << event }
+
+      expect { described_class.instrument_isolated(:pool_create, tenant: 'acme:writing') }.not_to(raise_error)
+
+      expect(events.map(&:payload)).to(eq([{ tenant: 'acme:writing' }]))
+      expect(described_class).to(have_received(:warn)
+        .with(/pool_create\.apartment subscriber raised RuntimeError: subscriber blew up/))
+    end
+
+    it 'does not let a failing warn escape either' do
+      ActiveSupport::Notifications.subscribe('pool_create.apartment') { raise('subscriber blew up') }
+      allow(described_class).to(receive(:warn).and_raise(IOError, 'closed stream'))
+
+      expect { described_class.instrument_isolated(:pool_create, tenant: 'acme:writing') }.not_to(raise_error)
+    end
+  end
 end

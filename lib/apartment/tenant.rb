@@ -2,6 +2,10 @@
 
 module Apartment
   module Tenant # rubocop:disable Metrics/ModuleLength
+    # IsolatedExecutionState key set while a reset of Current runs the leave
+    # callbacks (see leave_tenant_on_reset).
+    LEAVING_ON_RESET = :apartment_leaving_tenant_on_reset
+
     class << self # rubocop:disable Metrics/ClassLength
       # Switch to a tenant for the duration of the block.
       # Guaranteed cleanup via ensure — tenant context is always restored.
@@ -12,27 +16,82 @@ module Apartment
       def switch(tenant, &block)
         raise(ArgumentError, 'Apartment::Tenant.switch requires a block') unless block
 
+        result, release = switch_and_hold(tenant, &block)
+        release.call
+        result
+      end
+
+      # Like #switch, except the tenant outlives the block: it stays entered,
+      # and the tenant=… log tag stays pushed, until the returned release
+      # callable runs. Entering runs the adapter's :switch callbacks before the
+      # block, as #switch does; leaving runs them when release is called. If the
+      # block raises, the previous tenant is restored and the tag removed before
+      # the error propagates. This is for a scope that ends in a callback rather
+      # than a block return: the elevator holds a request's tenant until Rack
+      # closes the response body, because a streamed body runs after the
+      # middleware stack has returned. Application code uses #switch, and
+      # customizes switching with :switch callbacks.
+      #
+      # @api private
+      # @return [Array(Object, Proc)] the block's value, and the callable that
+      #   restores the previous tenant. Call it once, on the same thread or fiber.
+      def switch_and_hold(tenant, &block)
+        raise(ArgumentError, 'Apartment::Tenant.switch_and_hold requires a block') unless block
+
         guard_default_tenant_switch!(tenant)
 
         previous = Current.tenant
-        begin
-          Current.tenant = tenant
-          Current.previous_tenant = previous
-          if tagged_logging?
-            Rails.logger.tagged("tenant=#{tenant}", &block)
-          else
-            yield
-          end
+        callbacks = switch_callbacks?
+        entered = false
+        pop_log_tag = nil
+        # The tag nests inside the callbacks: pushed once the tenant is entered,
+        # popped before the leave callbacks run. The restore sits in an ensure so
+        # a raising pop cannot leave the tenant entered; restore_tenant puts the
+        # previous tenant back even when a leave callback raises.
+        release = lambda do
+          pop_log_tag&.call
         ensure
-          Current.tenant = previous
-          Current.previous_tenant = nil
+          restore_tenant(previous, callbacks: callbacks && entered)
         end
+        returned = false
+        begin
+          run_switch_callbacks(callbacks) do
+            Current.tenant = tenant
+            Current.previous_tenant = previous
+            entered = true
+          end
+          ensure_entered!(entered, tenant)
+          pop_log_tag = push_tenant_log_tag(tenant)
+          result = yield
+          returned = true
+        ensure
+          release.call unless returned
+        end
+        [result, release]
       end
 
       # Direct switch without block. Discouraged — prefer switch with block.
+      #
+      # When an :after callback leaves another tenant current, the previous
+      # tenant is put back, running the leave callbacks as a block's exit does
+      # so context the entry callbacks loaded is cleared, and
+      # TenantSwitchHalted is raised.
       def switch!(tenant)
-        Current.previous_tenant = Current.tenant
-        Current.tenant = tenant
+        previous = Current.tenant
+        previous_tenant = Current.previous_tenant
+        callbacks = switch_callbacks?
+        entered = false
+        run_switch_callbacks(callbacks) do
+          Current.previous_tenant = previous
+          Current.tenant = tenant
+          entered = true
+        end
+        begin
+          ensure_entered!(entered, tenant)
+        rescue TenantSwitchHalted
+          restore_tenant(previous, callbacks: callbacks, previous_tenant: previous_tenant) if entered
+          raise
+        end
       end
 
       # Current tenant name.
@@ -46,6 +105,32 @@ module Apartment
       # that read the default tenant need not branch on the apartment version.
       def default_tenant
         Apartment.config&.default_tenant
+      end
+
+      # Whether +name+ is a tenant this process knows: the default tenant, or a
+      # name Apartment.tenant_validator accepts. This is the elevator's check, so
+      # jobs, rake tasks, and console code apply the same rule as requests. It
+      # answers from config.tenants_provider (the built-in validator's semantics
+      # are in docs/upgrading-to-v4.md), so true means "in the tenant list", not
+      # "the schema or database exists". The default tenant is exempt because
+      # tenants_provider need not list it. False when Apartment is not configured
+      # (there is no list to be in), and for a blank name: blank means invalid, not
+      # the default tenant, so code that passes nil for the default should pass
+      # Tenant.default_tenant instead. A custom validator receives +name+ as given,
+      # as it did from the elevator (HostHash can return a Symbol); only the blank
+      # and default checks compare strings. Always true or false, whatever the
+      # validator returns.
+      #
+      #   raise(Apartment::TenantNotFound, name) unless Apartment::Tenant.valid?(name)
+      def valid?(name)
+        key = name.to_s
+        return false if key.empty?
+
+        config = Apartment.config
+        return false unless config
+        return true if key == config.default_tenant.to_s
+
+        Apartment.tenant_validator.call(name) ? true : false
       end
 
       # Reset to default tenant.
@@ -148,13 +233,18 @@ module Apartment
         return yield if Current.tenant.to_s == default.to_s
 
         previous = Current.tenant
+        callbacks = switch_callbacks?
+        entered = false
         begin
-          Current.tenant = default
-          Current.previous_tenant = previous
+          run_switch_callbacks(callbacks) do
+            Current.tenant = default
+            Current.previous_tenant = previous
+            entered = true
+          end
+          ensure_entered!(entered, default)
           yield
         ensure
-          Current.tenant = previous
-          Current.previous_tenant = nil
+          restore_tenant(previous, callbacks: callbacks && entered)
         end
       end
 
@@ -392,14 +482,122 @@ module Apartment
               'String or Symbol')
       end
 
+      # Leaves the tenant when Apartment::Current is reset (the Rails executor at
+      # the end of each request or job, a suite's after hook), so the :switch
+      # callbacks run there too and context a callback loaded (Time.zone, a
+      # thread local) cannot outlive its tenant. Runs before the reset, with a
+      # tenant set: a :before callback sees the tenant being left, an :after
+      # callback none. A raising callback is reported, not raised, so the reset
+      # still clears every attribute at the execution boundary.
+      #
+      # A callback that resets Current itself re-enters this through the
+      # before_reset hook while the tenant is still set; the flag ends that
+      # recursion there, and that inner reset clears the attributes. It lives in
+      # IsolatedExecutionState, not on Current, because the reset it guards
+      # would clear an attribute, and a fresh execution context swaps Current
+      # out. Only the call that set it clears it.
+      def leave_tenant_on_reset
+        return if Current.tenant.nil? || ActiveSupport::IsolatedExecutionState[LEAVING_ON_RESET]
+        return unless switch_callbacks?
+
+        ActiveSupport::IsolatedExecutionState[LEAVING_ON_RESET] = true
+        begin
+          run_switch_callbacks(true) do
+            Current.tenant = nil
+            Current.previous_tenant = nil
+          end
+        ensure
+          ActiveSupport::IsolatedExecutionState.delete(LEAVING_ON_RESET)
+        end
+      rescue StandardError => e
+        ActiveSupport.error_reporter.report(e, handled: true, source: 'apartment')
+      end
+
+      # Runs the adapter's :switch callbacks around a change of tenant, as v3's
+      # adapter switch! did, so `AbstractAdapter.set_callback(:switch, ...)` fires
+      # on entering a tenant and on leaving it: a :before callback sees the tenant
+      # being left, an :after callback the tenant entered. +callbacks+ is
+      # switch_callbacks?, decided once on entering a block and passed to its
+      # restore, so a switch without any callback stays a plain CurrentAttributes
+      # assignment and never resolves the adapter.
+      def run_switch_callbacks(callbacks, &)
+        return yield unless callbacks
+
+        adapter.run_callbacks(:switch, &)
+      end
+
+      # A :switch callback can halt the change of tenant without raising (a
+      # :before callback that throws :abort, an :around callback that does not
+      # yield), or leave another tenant current (an :after callback that calls
+      # switch! or resets Apartment::Current). Entering a tenant raises then
+      # rather than run the caller's work under the wrong tenant. Names compare
+      # as strings, as with_default_tenant's fast path does. Leaving needs no
+      # check: restore_tenant assigns the previous tenant again after the
+      # callbacks, and a reset of Current clears every attribute after
+      # leave_tenant_on_reset.
+      def ensure_entered!(entered, tenant)
+        raise(TenantSwitchHalted, tenant) unless entered
+        return if Current.tenant.to_s == tenant.to_s
+
+        raise(TenantSwitchHalted.new(tenant, current: Current.tenant))
+      end
+
+      # Scans the adapter classes first, so a switch never resolves the adapter
+      # when no :switch callback is set anywhere (a callback set on
+      # AbstractAdapter reaches every subclass, one set on a concrete adapter
+      # lives on that class only), then answers for the adapter in use.
+      def switch_callbacks?
+        base = Apartment::Adapters::AbstractAdapter
+        return false if [base, *base.descendants].all? { |klass| klass.__callbacks[:switch].empty? }
+
+        current = adapter
+        current.is_a?(base) && !current.class.__callbacks[:switch].empty?
+      end
+
+      # Leaves the tenant on the way out of a block switch, and out of a switch!
+      # whose :after callback left another tenant current. The assignment is
+      # repeated after the callbacks so a raising callback cannot leave the
+      # entered tenant in place. +callbacks+ is false when entering never
+      # completed (a :before callback raised): the tenant never changed, so
+      # there is nothing to leave. +previous_tenant+ is what switch! found
+      # there; a block's scope always ends with nil.
+      def restore_tenant(previous, callbacks:, previous_tenant: nil)
+        run_switch_callbacks(callbacks) do
+          Current.tenant = previous
+          Current.previous_tenant = previous_tenant
+        end
+      ensure
+        Current.tenant = previous
+        Current.previous_tenant = previous_tenant
+      end
+
       def adapter
         Apartment.adapter or
           raise(ConfigurationError, 'Apartment adapter not configured. Call Apartment.configure first.')
       end
 
+      # Tag Rails.logger with the tenant and return the callable that removes
+      # the tag, or nil when tagging is off. The tag lasts as long as the tenant
+      # does: #switch removes it when its block returns, the elevator when Rack
+      # closes the response body, so lines a streamed body logs keep it. This is
+      # the push_tags/pop_tags pair Rails::Rack::Logger uses to keep its request
+      # tags until the body closes. The block form of #tagged cannot outlive its
+      # block, and through a BroadcastLogger with two tagged loggers it runs the
+      # block once per logger. pop_tags goes to the logger that was tagged, even
+      # if Rails.logger is reassigned in between; like #switch_and_hold's
+      # release, it must run on the thread or fiber that pushed, since the tag
+      # stack lives in ActiveSupport::IsolatedExecutionState.
+      def push_tenant_log_tag(tenant)
+        return unless tagged_logging?
+
+        logger = Rails.logger
+        logger.push_tags("tenant=#{tenant}")
+        -> { logger.pop_tags(1) }
+      end
+
       def tagged_logging?
-        Apartment.config&.active_record_log &&
-          defined?(Rails) && Rails.logger.respond_to?(:tagged)
+        Apartment.config&.active_record_log && defined?(Rails) &&
+          Rails.logger.respond_to?(:push_tags) && Rails.logger.respond_to?(:pop_tags)
       end
 
       # Resolve config.excluded_models strings into pinned model registrations.

@@ -169,11 +169,11 @@ However, Rails' `PostgreSQLAdapter#configure_connection` still issues a one-time
 
 - **Without PgBouncer**: No issue. Connections are long-lived; the `SET` happens once at creation.
 - **With PgBouncer in session mode**: No issue. Session-pinned connections are expected.
-- **With PgBouncer in transaction mode**: **UNSAFE by default — silent cross-tenant reads**, not merely session pinning. The establishment `SET` lands on an arbitrary backend; with tenants multiplexed onto shared backends the last `SET` wins for everyone, and a client silently receives another tenant's rows. The only safe configurations are `session` mode, or `transaction` mode on **PostgreSQL 18+** with `track_extra_parameters = IntervalStyle,search_path`.
+- **With PgBouncer in transaction mode**: **UNSAFE unless PgBouncer tracks `search_path` — silent cross-tenant reads**, not merely session pinning. The establishment `SET` lands on an arbitrary backend; with tenants multiplexed onto shared backends the last `SET` wins for everyone, and a client silently receives another tenant's rows. The only safe configurations are `session` mode, or `transaction` mode on **PostgreSQL 18+** with `search_path` tracked (by default from PgBouncer 1.26.0, via `track_extra_parameters = IntervalStyle,search_path` before that), and through PgBouncer 1.26.1 not for tenant names that differ only in case (pgbouncer#1644).
 
 **Status — superseded by the W4 spike (2026-07-12).** This section previously proposed setting `search_path` via the libpq `options` connection parameter as the "preferred" fix, with `track_extra_parameters` as a fallback requiring Citus 12+. **Both claims were wrong**, and were corrected empirically in [`w4-pgbouncer-libpq-spike.md`](w4-pgbouncer-libpq-spike.md):
 
-- **The libpq `options` approach does not work.** PgBouncer *rejects* the `options` startup packet (`FATAL: unsupported startup parameter in options: search_path`) unless `search_path` is already in `track_extra_parameters` — and once it is, the plain `SET` path v4 uses today is already safe and multiplexed. `options` is dominated; it buys nothing here.
+- **The libpq `options` approach does not work.** PgBouncer 1.25 and older *reject* the `options` startup packet (`FATAL: unsupported startup parameter in options: search_path`) unless `search_path` is already in `track_extra_parameters` — and once it is, the plain `SET` path v4 uses today is already safe and multiplexed. `options` is dominated; it buys nothing here.
 - **`track_extra_parameters` is the real fix, and it no longer needs Citus.** `search_path` was not reported to clients by PostgreSQL before **version 18**; vanilla PG 18 reports it, so PgBouncer can track it. Citus 12+ backports the same reporting to older servers.
 - **On PostgreSQL ≤ 17, transaction mode cannot be made safe** by any gem change or PgBouncer setting.
 
@@ -662,14 +662,16 @@ end
 ```ruby
 class Apartment::Railtie < Rails::Railtie
   # NOTE on hook choice: this runs as `config.after_initialize`, NOT as a
-  # named `initializer`. The predicate below reads the live
-  # `ActiveSupport::IsolatedExecutionState.isolation_level`, which is only
-  # set after AS's `active_support.isolation_level` initializer copies
-  # `app.config.active_support.isolation_level` into it. Reading it from a
-  # peer `initializer` block would race that ordering and false-warn for
-  # apps that opted into :fiber via config. `after_initialize` runs after
-  # all initializers, so the read is unambiguous.
-  config.after_initialize do
+  # named `initializer`, but `after_initialize` alone does not order the read
+  # after Rails'. AS's `active_support.isolation_level` initializer applies
+  # `app.config.active_support.isolation_level` in an `after_initialize` hook
+  # of its own, registered during boot, while this Railtie's hook is
+  # registered when the gem loads, so it runs first and the live
+  # `ActiveSupport::IsolatedExecutionState.isolation_level` still reads
+  # :thread in an app that set :fiber. The predicate therefore reads the
+  # app's config first and falls back to the live level only when the app
+  # sets none (Rails' hook then leaves the level alone).
+  config.after_initialize do |app|
     next unless Apartment.config
 
     Apartment.validate_config!  # Fail fast: tenant_strategy required, tenants_provider must be callable
@@ -689,7 +691,9 @@ class Apartment::Railtie < Rails::Railtie
     # share_with mismatch by prepending Live#process with
     # Apartment::Patches::LiveTenantPropagation. Backports rails/rails#56902.
     # See docs/designs/rails-boundary-tenancy.md.
-    if ActiveSupport::IsolatedExecutionState.isolation_level == :thread
+    level = app.config.active_support.isolation_level ||
+            ActiveSupport::IsolatedExecutionState.isolation_level
+    if level == :thread
       Rails.logger.warn "[Apartment] ActiveSupport::IsolatedExecutionState.isolation_level " \
         "is :thread. v4 recommends :fiber for fiber-aware concurrency. Set " \
         "`config.active_support.isolation_level = :fiber` in your application config."
@@ -806,15 +810,9 @@ The upgrade guide (step 6) notes removing the `apartment-sidekiq` gem. Additiona
 
 ## Notification Events
 
-Following ActiveSupport::Notifications `"verb.namespace"` convention:
+Events follow the ActiveSupport::Notifications `"verb.namespace"` convention. The catalog of what the gem emits, with payloads, is [docs/observability.md](../observability.md#event-catalog); it is the only list kept current.
 
-| Event | Payload | When |
-|-------|---------|------|
-| `switch.apartment` | `{ tenant:, previous_tenant: }` | Tenant switch (block or bang) |
-| `create.apartment` | `{ tenant: }` | Tenant created |
-| `drop.apartment` | `{ tenant: }` | Tenant dropped |
-| `evict.apartment` | `{ tenant:, reason: }` | Pool evicted (idle/lru) |
-| `pool_stats.apartment` | `{ total_pools:, total_connections:, ... }` | Periodic stats (if subscribed) |
+Two events this design listed were never built. Nothing is emitted per tenant switch (`switch.apartment`): a v4 switch is an assignment to `Apartment::Current`. Code that needs to act on a switch sets a `:switch` callback, which runs on every change of tenant ([Callbacks](../../README.md#callbacks)). There is no periodic `pool_stats.apartment` either: pool counts come from `PoolManager#stats` and the gauges `Apartment::PoolObserver` samples.
 
 ## Testing Strategy
 

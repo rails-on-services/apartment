@@ -30,6 +30,8 @@ The block override and the configured provider accept different input shapes by 
 
 Dropping a tenant is a behaviour change worth checking before you upgrade. `drop_tenant` now runs on `ddl_role` like create does, because `DROP SCHEMA` requires ownership and the container is owned by `ddl_role`. If you drop tenants today from a role that happens to hold the privilege, that role is no longer the one executing the drop.
 
+v3's `Apartment.db_migrate_tenants = false`, set in the Rakefile before `load_tasks`, is now `config.auto_migrate_tenants = false` in the `Apartment.configure` block, and `APARTMENT_AUTO_MIGRATE_TENANTS` overrides it for one run (see [Migrations](../README.md#migrations)). The hook it turns off is narrower in v4: tenants migrate after `db:migrate`, the primary database's `db:migrate:NAME`, and `db:prepare` only (v3 did not hook `db:prepare`). v3 also ran tenant tasks after `db:rollback`, `db:migrate:up`, `db:migrate:down`, `db:migrate:redo`, and `db:seed`, and before `db:drop`. v4 has no tenant counterpart for `db:migrate:up`, `db:migrate:down`, `db:migrate:redo`, or dropping every tenant (`apartment:drop` takes one name); run `apartment:rollback` or `apartment:seed` yourself where you relied on those. A hook you add back for them can ask `Apartment.auto_migrate_tenants?`, which honours the same config and environment variable.
+
 Config is frozen after `Apartment.configure`. No runtime mutation; attempting to change config values after boot raises `FrozenError`.
 
 Before/after:
@@ -71,6 +73,18 @@ end
 `switch!` still exists for console/REPL use but is discouraged in application code. `switch!` is **not deprecated** — it remains the correct primitive for non-block scopes (suite bootstrap, `before(:context)` hooks, structural test setup where an `around` can't reach in). The "prefer blocks" guidance applies when a block is natural.
 
 `Apartment::Tenant.current` is unchanged between v3 and v4.
+
+**A switch no longer checks that the tenant exists.** v3's switch changed the connection (`SET search_path`, or a connect to the tenant's database) and raised `Apartment::TenantNotFound` when the schema or database was missing. A v4 switch only sets `Apartment::Current.tenant`; the tenant's pool is built by the first query, so a missing tenant fails there instead, with the engine's own error in every environment, or not at all: on PostgreSQL schema-per-tenant, PostgreSQL skips a missing schema in `search_path` and the query falls through to the persistent schemas, so it raises an undefined-table error (`PG::UndefinedTable`) only when no persistent schema has a table of that name. When one does, the query reads and writes that table instead, with nothing raised. SQLite creates a missing tenant's database file on connect, so the query runs against an empty database, and in development and test the pending-migration check reports that file as pending (`Apartment::PendingMigrationError`). Requests are covered by the elevator's tenant validation (see [Elevator Tenant Validation](#elevator-tenant-validation)). Code outside a request that rescued `TenantNotFound` around a switch (jobs, rake tasks, admin tools) gets no exception to rescue; check first:
+
+```ruby
+raise(Apartment::TenantNotFound, tenant) unless Apartment::Tenant.valid?(tenant)
+
+Apartment::Tenant.switch(tenant) { ... }
+```
+
+`Tenant.valid?` is the check the elevator makes: the default tenant is always valid, and any other name goes to `tenant_validator`, which answers from `tenants_provider`, not from the database. A blank name is invalid rather than the default tenant, so code that passes `nil` to mean the default should pass `Apartment::Tenant.default_tenant`. While `tenants_provider` is failing, the built-in validator fails open (see [Elevator Tenant Validation](#elevator-tenant-validation)), so this guard lets any name through until the provider recovers. On 4.0.0.alpha15 and earlier, write that rule out: `tenant.to_s == Apartment::Tenant.default_tenant.to_s || Apartment.tenant_validator.call(tenant)`. With `config.tenant_validator = false` (see [Elevator Tenant Validation](#elevator-tenant-validation)) it accepts every name, so the guard checks nothing: the elevator that made it redundant for requests does not see jobs or rake tasks. Those callers then need their own check, such as `tenant.to_s == Apartment::Tenant.default_tenant.to_s || Apartment.config.tenants_provider.call.map(&:to_s).include?(tenant.to_s)` where listing the tenants is cheap enough. The same laziness affects code that switches into a tenant and then creates it: it works while nothing queries before `Tenant.create`, but a query there builds the tenant's pool against a schema that doesn't exist yet, and in development `check_pending_migrations` rejects that pool. Create the tenant first, or switch only around work that runs after the create.
+
+**Apps that wrap `Apartment::Tenant.switch`** (a module prepended onto `Apartment::Tenant.singleton_class`, to load per-tenant context or check the tenant exists) should move that code into a `:switch` callback: the v4 elevator enters a request's tenant without calling `switch`, so the wrapper no longer runs for requests. Callbacks run on every change of tenant, the elevator's included; see [Callbacks](../README.md#callbacks).
 
 ### New v4 predicates and guard (optional)
 
@@ -154,6 +168,15 @@ end
 
 Configure `config.tenant_not_found_handler` for a custom not-found response instead of the default 404. See `docs/designs/elevator-tenant-validation.md` for the full design.
 
+The built-in validator answers from `tenants_provider`, not from the database, so it says whether a name is in your tenant list, not whether its schema or database exists:
+
+- It caches the names in memory for 5 minutes. The first lookup after that calls `tenants_provider` inline to reload them, and other requests use the old list until it finishes.
+- A name it doesn't know triggers a reload, at most once every 5 seconds per process, so a tenant created by another process is usually recognised within seconds. A request that arrives during or just after another reload can still be rejected until the next one.
+- `Tenant.create` and `Tenant.drop` update it at once in the process that ran them.
+- While `tenants_provider` raises, or returns something that isn't Enumerable, it fails open: every name is valid, each failed reload logs an error, and it retries every 5 seconds.
+- The default tenant is valid only if `tenants_provider` lists it. The elevator skips validation for the default tenant, and so does `Apartment::Tenant.valid?`; code that calls `Apartment.tenant_validator` directly has to exempt it too (see [Tenant API](#tenant-api)).
+- With `config.tenant_validator = false`, every name is valid.
+
 If your elevator subclass already rejects unknown tenants in `parse_tenant_name` (e.g., filtering against a shared cache of valid names), the validator is structurally redundant — set `config.tenant_validator = false`. See the design doc's *When to disable validation* section.
 
 If you provision tenants outside `Apartment::Tenant.create` / `.drop` (raw `psql`, `pg_restore`, a separate schema-cloning job), call `Apartment::Lifecycle.notify_created(name)` / `notify_dropped(name)` after the schema is live. The lifecycle calls publish the `create.apartment` / `drop.apartment` notifications the validator subscribes to, so the new tenant is valid on the very next request instead of waiting for rebuild-on-miss. In-process only — multi-process propagation needs a custom validator (see the design doc's *Multi-process deployments* section).
@@ -163,7 +186,7 @@ If you provision tenants outside `Apartment::Tenant.create` / `.drop` (raw `psql
 v4 uses pool-per-tenant instead of thread-local switching. Each tenant gets a dedicated `ActiveRecord::ConnectionAdapters::ConnectionPool` managed by `Apartment::PoolManager`.
 
 > [!WARNING]
-> **v4 does not make PgBouncer/RDS-Proxy transaction mode safe — do not assume the upgrade fixed pooling.** v4 removes the *per-request* `SET search_path` that v3 issued, but Rails still issues one per connection establishment, and under PgBouncer transaction mode that is enough to serve one tenant another tenant's rows, silently. Safe configurations are PgBouncer `session` mode, or `transaction` mode on **PostgreSQL 18+** with `track_extra_parameters = IntervalStyle,search_path`. On PostgreSQL ≤ 17, transaction mode cannot be made safe. See [Connection Poolers](connection-poolers.md).
+> **v4 does not make PgBouncer/RDS-Proxy transaction mode safe — do not assume the upgrade fixed pooling.** v4 removes the *per-request* `SET search_path` that v3 issued, but Rails still issues one per connection establishment, and under PgBouncer transaction mode that is enough to serve one tenant another tenant's rows, silently. Safe configurations are PgBouncer `session` mode, or `transaction` mode on **PostgreSQL 18+** with `search_path` tracked: PgBouncer 1.26 and newer track it by default, and older versions need `track_extra_parameters = IntervalStyle,search_path`. Through PgBouncer 1.26.1, tenants whose names differ only in letter case are unsafe even then. On PostgreSQL ≤ 17, transaction mode cannot be made safe. See [Connection Poolers](connection-poolers.md).
 >
 > This is not a v4 regression — v3 has the same exposure, and more of it. But if you are moving to v4 *because* of its pooler goals, read that guide before changing your pooler configuration.
 
@@ -176,7 +199,7 @@ config.active_support.isolation_level = :fiber
 
 The Railtie emits a boot-time warning when `isolation_level` is `:thread`.
 
-Two caveats apply at `:fiber`:
+Three caveats apply at `:fiber`:
 
 - **`ActionController::Live`**: works out of the box under both `:thread` and `:fiber` isolation. Apartment v4 prepends `ActionController::Live#process` with `Apartment::Patches::LiveTenantPropagation`, which mirrors `Fiber.current.active_support_execution_state` onto `Thread.current`'s accessor for the duration of the request. Rails' own `share_with` then finds the right data and propagates *all* `CurrentAttributes` (apartment's tenant plus any app-defined ones) into the spawned streaming thread. No user code changes required for the standard case. This is a backport of [rails/rails#56902](https://github.com/rails/rails/pull/56902) and will become a redundant no-op once that change reaches a stable Rails release. Caveats:
   - **User-spawned threads or fibers inside a Live action** (`Thread.new { ... }`, `Async {}`, raw `Fiber.new`) are not covered and still need explicit `Apartment::Tenant.switch` wrapping — same contract `:fiber` isolation imposes everywhere else.
@@ -184,23 +207,24 @@ Two caveats apply at `:fiber`:
 
   See [`docs/designs/rails-boundary-tenancy.md`](designs/rails-boundary-tenancy.md).
 - Child fibers spawned inside a request (`Fiber.new { ... }.resume`) get their own attribute store and do not inherit the parent fiber's `CurrentAttributes` — see [rails/rails#48279](https://github.com/rails/rails/issues/48279) (closed as "not planned"). Use `Apartment::Tenant.switch` inside the child fiber, not before it.
+- **External enumeration runs on a fiber too.** `Enumerator#next` and `#peek` run the enumerator's block on a fiber of its own, so under `:fiber` isolation that block sees no tenant and its queries go to the default tenant. That covers an `Enumerator.new` or `Enumerator::Lazy` consumed with `next`, and library code that pulls rows that way (some streaming and CSV export helpers do); internal iteration (`each`, `find_each`, `in_batches`) is unaffected. Switch inside the enumerator's block, or stay on `:thread` isolation if such code is hard to find.
 
 ### Pinned Model Connections
 
-In v3, pinned (excluded) models always received their own connection pool via `establish_connection`. This meant they never participated in the same database transaction as tenant-scoped models.
+What v3 did with excluded models depended on `use_schemas`. With `use_schemas = true`, v3's default, the PostgreSQL and MySQL schema adapters qualified each excluded model's table name with the default schema or database and kept the model on the shared connection, so its writes were already inside the tenant's transaction. With `use_schemas = false`, and on SQLite, v3 gave each excluded model its own pool via `establish_connection`.
 
-v4 fixes this for strategies where the database engine supports cross-schema/database queries on a single connection:
+v4 keeps pinned models on the tenant's connection wherever the engine can reach the pinned table from it:
 
-| Strategy | Pinned model connection in v4 |
-|---|---|
-| PostgreSQL schema | Shares tenant connection (qualified table name) |
-| MySQL / Trilogy | Shares tenant connection (qualified table name) |
-| PostgreSQL database-per-tenant | Separate pool (unchanged from v3) |
-| SQLite | Separate pool (unchanged from v3) |
+| Strategy | Pinned model connection in v4 | Compared with v3 |
+|---|---|---|
+| PostgreSQL schema | Shares tenant connection (qualified table name) | Unchanged |
+| MySQL / Trilogy | Shares tenant connection (qualified table name) | Unchanged from `use_schemas = true`; changed from `use_schemas = false`, which gave pinned models their own pool |
+| PostgreSQL database-per-tenant | Separate pool | Unchanged |
+| SQLite | Separate pool | Unchanged |
 
-For PG schema and MySQL/Trilogy, pinned models now use the tenant's connection pool with a fully qualified table name (e.g. `public.delayed_jobs`). This means pinned model writes participate in the same transaction as tenant DML.
+On the shared strategies, a pinned model uses the tenant's connection pool with a fully qualified table name (e.g. `public.delayed_jobs`), so its writes participate in the same transaction as tenant DML.
 
-**Action required if you relied on the old behavior:**
+**Action required only if you ran MySQL or Trilogy with `use_schemas = false` on v3**, the one case where a pinned model moves from its own pool to the tenant's connection:
 
 If your code assumes that pinned model writes survive a tenant transaction rollback (e.g., enqueuing a job and deliberately rolling back tenant data), set `force_separate_pinned_pool: true` in your Apartment config:
 
@@ -213,7 +237,9 @@ end
 
 `after_commit` callbacks still fire as before. The difference is that pinned model writes are now inside the tenant transaction, so an `ActiveRecord::Rollback` that aborts the transaction will also roll back pinned model writes. Apps using `after_commit` for job enqueueing are unaffected.
 
-For PG database-per-tenant and SQLite, pinned model behavior is unchanged from v3. For MySQL multi-server setups where tenant databases are on different hosts, set `force_separate_pinned_pool: true`.
+For MySQL multi-server setups where tenant databases are on different hosts, set `force_separate_pinned_pool: true`.
+
+On the separate-pool path a pinned model gets a pool for each role its connection has: the `:writing` one, plus one for every other role the app connects with, such as the `:reading` role of `connects_to database: { writing: :primary, reading: :replica }`. Each is built from that role's own configuration with the default tenant's search path, so a pinned model read inside `connected_to(role: :reading)` goes to the replica's default tenant.
 
 `pin_tenant` defers processing until the class body closes (when called after `Apartment.activate!`), so `self.table_name`, `table_name_prefix`, and `table_name_suffix` can appear anywhere in the class body. No ordering requirement between `pin_tenant` and table name configuration. For readability, declare table name configuration first thing in the class body, even before `include`/`prepend` statements. This works for standard `class MyModel < ApplicationRecord` definitions (source-parsed files loaded by Zeitwerk). For `MyModel = Class.new(ApplicationRecord) { ... }` style, the deferral cannot fire; call `Apartment.process_pinned_model(MyModel)` explicitly after assigning the constant.
 
@@ -229,6 +255,26 @@ Key config options for pool tuning:
 | `max_total_connections` | nil | **Deprecated** (removed in v5); aliases `max_tenant_pools` |
 | `pool_overflow_policy` | `:evict_idle` | At-capacity-with-no-idle-pool behavior: `:evict_idle` (soft) or `:raise` (hard) |
 | `reap_in_test` | `false` | Keep the reaper running under `Rails.env.test?`; `true` avoids a boot guard for deployments that run test-env semantics |
+
+### Raw SQL that names a pinned table
+
+On PostgreSQL schema-per-tenant, a pinned model's table name is qualified with the default tenant's schema, `public.accounts` rather than `accounts`, with or without `force_separate_pinned_pool`, as v3's `excluded_models` did. SQL that Active Record builds from the name reaches the default tenant's table, including an association join from a tenant model (`Post.joins(:account)`) and a subquery. Through 4.0.0.alpha15 the flag left the name bare, so those joins read the tenant's copy of the table and returned no rows, with nothing raised.
+
+Rails generates invalid SQL for a few query shapes on a schema-qualified table name, such as an alias or `from(subquery, Account.table_name)`, and raises `PG::SyntaxError` ([rails/rails#59736](https://github.com/rails/rails/issues/59736), open). Pinned models on the default path have always met these; with the flag they now do too.
+
+An implicit `has_and_belongs_to_many` between a pinned model and a tenant model derives its join table from both table names, so the qualified name gives `public.accounts_tags`, the default tenant's table, rather than the tenant's `accounts_tags`. Use `has_many :through`, as the README recommends for pinned models, or name the table with `join_table:`. The default path has always derived it this way; with the flag it now does too.
+
+SQL that names the table without going through the model is not covered. A tenant connection resolves a bare `accounts` through the tenant's `search_path`, and with `schema_load_strategy: :schema_rb` (or `:sql`) every tenant schema has its own copy of every table in the schema file, pinned ones included, empty and ahead of the default tenant. A raw query, a string `joins`, or a database view created in a tenant schema then reads the empty copy and returns no rows, with nothing raised. Name the default tenant's table explicitly when building SQL, and quote the schema and the table separately, so a schema such as `shared-data` or a mixed-case name still works:
+
+```ruby
+connection = Account.connection
+accounts_table = [Apartment::Tenant.default_tenant, Account.table_name.split('.').last]
+  .map { |name| connection.quote_table_name(name) }
+  .join('.')
+# => "public"."accounts"
+```
+
+Or use the pinned model's own queries (`Account.where(...)`, `post.account`) rather than SQL that names the table.
 
 ## Migration Steps
 

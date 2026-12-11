@@ -6,6 +6,9 @@ that workstream was built around (set `search_path` via the libpq `options` conn
 parameter) buys nothing against PgBouncer, while the thing that actually governs
 correctness — a PgBouncer setting plus a PostgreSQL version floor — was not in scope at all.
 
+> [!NOTE]
+> **Update, 2026-11-30: measured on PgBouncer 1.25.2; 1.26 changed findings 1 and 2.** PgBouncer 1.26.0 (2026-09-23) tracks `search_path` by default, so on PostgreSQL 18 a stock 1.26 isolates tenants, and it accepts the `options` startup packet instead of rejecting it. Findings 3 to 5 stand. Separately, PgBouncer compares tracked values case-insensitively through 1.26.1, so tenant names that differ only in case collide even with `search_path` tracked (pgbouncer#1644). Current guidance: [`connection-poolers.md`](../connection-poolers.md).
+
 ## Verdict
 
 1. **v4 on a stock PgBouncer in transaction mode silently reads other tenants' data.** Not a
