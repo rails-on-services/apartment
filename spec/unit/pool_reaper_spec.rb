@@ -654,7 +654,7 @@ RSpec.describe(Apartment::PoolReaper) do
 
       reaper.admit!('incoming')
 
-      expect(events.last.payload[:skipped]).to(eq({ pinned: 0, in_use: 0, default: 2 }))
+      expect(events.last.payload[:skipped]).to(eq({ pinned: 0, in_use: 0, default: 2, pending: 0 }))
     ensure
       ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
     end
@@ -727,7 +727,7 @@ RSpec.describe(Apartment::PoolReaper) do
 
         reaper.admit!('incoming')
 
-        expect(events.last.payload[:skipped]).to(eq({ pinned: 0, in_use: 2, default: 0 }))
+        expect(events.last.payload[:skipped]).to(eq({ pinned: 0, in_use: 2, default: 0, pending: 0 }))
       ensure
         ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
       end
@@ -744,7 +744,7 @@ RSpec.describe(Apartment::PoolReaper) do
         reaper.admit!('incoming')
 
         payload = events.last.payload
-        expect(payload[:skipped]).to(eq({ pinned: 1, in_use: 2, default: 0 }))
+        expect(payload[:skipped]).to(eq({ pinned: 1, in_use: 2, default: 0, pending: 0 }))
         # The invariant docs/observability.md documents for dashboard authors:
         # every candidate the failed scan saw lands in exactly one bucket, and
         # `current` is read before the incoming pool is inserted, so the three
@@ -775,7 +775,7 @@ RSpec.describe(Apartment::PoolReaper) do
         reaper.admit!('incoming')
 
         payload = events.last.payload
-        expect(payload[:skipped]).to(eq({ pinned: 0, in_use: 4, default: 0 }))
+        expect(payload[:skipped]).to(eq({ pinned: 0, in_use: 4, default: 0, pending: 0 }))
         expect(payload[:in_use_breakdown]).to(eq({ leased: 2, open_transaction: 2 }))
         expect(payload[:skipped].values.sum).to(eq(payload[:current]))
       ensure
@@ -810,7 +810,7 @@ RSpec.describe(Apartment::PoolReaper) do
 
         payload = events.last.payload
         expect(payload[:in_use_breakdown].values.sum).to(eq(payload[:skipped][:in_use]))
-        expect(payload[:skipped]).to(eq({ pinned: 0, in_use: 2, default: 0 }))
+        expect(payload[:skipped]).to(eq({ pinned: 0, in_use: 2, default: 0, pending: 0 }))
         expect(reaper).to(have_received(:warn).with(/torn_c.*pool torn down/))
       ensure
         ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
@@ -835,7 +835,7 @@ RSpec.describe(Apartment::PoolReaper) do
 
         reaper.admit!('incoming')
 
-        expect(events.last.payload[:skipped]).to(eq({ pinned: 0, in_use: 2, default: 0 }))
+        expect(events.last.payload[:skipped]).to(eq({ pinned: 0, in_use: 2, default: 0, pending: 0 }))
         expect(events.last.payload[:in_use_breakdown]).to(eq({ leased: 2, open_transaction: 0 }))
       ensure
         ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
@@ -850,6 +850,147 @@ RSpec.describe(Apartment::PoolReaper) do
           .to(raise_error(Apartment::PoolCapacityReached, /capacity/))
         expect(disconnect_calls).to(be_empty)
       end
+    end
+
+    # A pool another thread has just built and not yet leased from has no
+    # connection, so neither :pinned nor :in_use applied, and when every older
+    # pool was busy the scan took it. That thread's first checkout then raised
+    # ConnectionNotEstablished, or lost its connection mid-connect (#530).
+    context 'when the only other candidate was just built and has no connection yet' do
+      def pool_with(*conns)
+        pool = Object.new
+        pool.define_singleton_method(:connections) { conns }
+        pool
+      end
+
+      def age_insert(tenant, seconds)
+        pool_manager.instance_variable_get(:@created_at)[tenant] =
+          [pool_manager.peek(tenant), Process.clock_gettime(Process::CLOCK_MONOTONIC) - seconds]
+      end
+
+      before do
+        pool_manager.fetch_or_create('busy') { in_use_pool(leased: true) }
+        stamp('busy', 300)
+      end
+
+      it 'does not evict it' do
+        pool_manager.fetch_or_create('fresh') { pool_with }
+
+        reaper.admit!('incoming')
+
+        expect(pool_manager.tracked?('fresh')).to(be(true))
+        expect(disconnect_calls).to(be_empty)
+      end
+
+      it 'tallies it as pending on cap_unmet' do
+        pool_manager.fetch_or_create('fresh') { pool_with }
+        events = Concurrent::Array.new
+        ActiveSupport::Notifications.subscribe('cap_unmet.apartment') { |e| events << e }
+
+        reaper.admit!('incoming')
+
+        payload = events.last.payload
+        expect(payload[:skipped]).to(eq({ pinned: 0, in_use: 1, default: 0, pending: 1 }))
+        expect(payload[:skipped].values.sum).to(eq(payload[:current]))
+      ensure
+        ActiveSupport::Notifications.unsubscribe('cap_unmet.apartment')
+      end
+
+      it 'evicts it once it is older than the grace window' do
+        pool_manager.fetch_or_create('fresh') { pool_with }
+        age_insert('fresh', described_class::FIRST_CHECKOUT_GRACE + 1)
+
+        reaper.admit!('incoming')
+
+        expect(disconnect_calls).to(eq(['fresh']))
+      end
+
+      # Pending means "no connection yet", not "new": once the first checkout has
+      # come and gone, an idle pool is an ordinary eviction candidate.
+      it 'evicts a pool just built whose connection is already checked in' do
+        idle_conn = Object.new
+        idle_conn.define_singleton_method(:in_use?) { false }
+        idle_conn.define_singleton_method(:open_transactions) { 0 }
+        pool_manager.fetch_or_create('fresh') { pool_with(idle_conn) }
+
+        reaper.admit!('incoming')
+
+        expect(disconnect_calls).to(eq(['fresh']))
+      end
+
+      # The first connection is adopted and leased between two reads of the
+      # pool: the first read sees none, every later one sees it leased. Read
+      # in_use-then-pending, both guards answered no and the pool was evicted
+      # mid-checkout. Pending reads first, so whichever read sees the lease is
+      # the in_use one.
+      it 'protects a pool whose first connection arrives between the protection reads' do
+        leased = Object.new
+        leased.define_singleton_method(:in_use?) { true }
+        leased.define_singleton_method(:open_transactions) { 0 }
+        reads = 0
+        arriving = Object.new
+        arriving.define_singleton_method(:connections) { (reads += 1) == 1 ? [] : [leased] }
+        pool_manager.fetch_or_create('arriving') { arriving }
+
+        reaper.admit!('incoming')
+
+        expect(pool_manager.tracked?('arriving')).to(be(true))
+      end
+
+      it 'with :raise raises PoolCapacityReached rather than evict it' do
+        raising = described_class.new(
+          pool_manager: pool_manager, interval: 0.05, idle_timeout: 999,
+          max_total: 2, default_tenant: 'public', overflow_policy: :raise, on_evict: on_evict
+        )
+        pool_manager.fetch_or_create('fresh') { pool_with }
+
+        expect { raising.admit!('incoming') }.to(raise_error(Apartment::PoolCapacityReached))
+        expect(pool_manager.tracked?('fresh')).to(be(true))
+      end
+    end
+  end
+
+  describe 'pending pool protection on the timer path' do
+    it 'skips a pool just built with no connection on the idle pass' do
+      fresh = Object.new
+      fresh.define_singleton_method(:connections) { [] }
+      pool_manager.fetch_or_create('fresh') { fresh }
+      pool_manager.instance_variable_get(:@timestamps)['fresh'] =
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) - 10
+      events = Concurrent::Array.new
+      ActiveSupport::Notifications.subscribe('skip_evict.apartment') { |e| events << e }
+
+      reaper.run_cycle
+
+      expect(pool_manager.tracked?('fresh')).to(be(true))
+      expect(events.map { |e| e.payload.slice(:reason, :eviction_reason) })
+        .to(eq([{ reason: :pending, eviction_reason: :idle }]))
+    ensure
+      ActiveSupport::Notifications.unsubscribe('skip_evict.apartment')
+    end
+
+    it 'skips a pool just built with no connection and reports it as pending' do
+      lru_reaper = described_class.new(
+        pool_manager: pool_manager, interval: 0.05, idle_timeout: 999, max_total: 1, on_evict: on_evict
+      )
+      fresh = Object.new
+      fresh.define_singleton_method(:connections) { [] }
+      pool_manager.fetch_or_create('fresh') { fresh }
+      pool_manager.fetch_or_create('older') { 'pool_older' }
+      # fresh is least recently used, so an unprotected LRU pass takes it first
+      pool_manager.instance_variable_get(:@timestamps)['fresh'] =
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) - 100
+      events = Concurrent::Array.new
+      ActiveSupport::Notifications.subscribe('skip_evict.apartment') { |e| events << e }
+
+      lru_reaper.run_cycle
+
+      expect(pool_manager.tracked?('fresh')).to(be(true))
+      expect(disconnect_calls).to(eq(['older']))
+      expect(events.map { |e| e.payload.slice(:tenant, :reason, :eviction_reason) })
+        .to(eq([{ tenant: 'fresh', reason: :pending, eviction_reason: :lru }]))
+    ensure
+      ActiveSupport::Notifications.unsubscribe('skip_evict.apartment')
     end
   end
 

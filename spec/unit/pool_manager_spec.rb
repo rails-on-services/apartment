@@ -217,6 +217,72 @@ RSpec.describe(Apartment::PoolManager) do
     end
   end
 
+  # The insert time PoolReaper reads to protect a pool between its insert and its
+  # first checkout (#530). It must be separate from the last-use timestamp: a
+  # pool that is reused but never checked out would otherwise stay "new" forever.
+  describe '#created_within?' do
+    def age_insert(tenant_key, seconds)
+      manager.instance_variable_get(:@created_at)[tenant_key] =
+        [manager.peek(tenant_key), Process.clock_gettime(Process::CLOCK_MONOTONIC) - seconds]
+    end
+
+    it 'is true for a pool just built, with or without an admission controller' do
+      manager.fetch_or_create('uncapped') { 'pool_u' }
+      manager.admission_controller = Object.new.tap { |c| c.define_singleton_method(:admit!) { |_key| nil } }
+      manager.fetch_or_create('capped') { 'pool_c' }
+
+      expect(manager.created_within?('uncapped', 5)).to(be(true))
+      expect(manager.created_within?('capped', 5)).to(be(true))
+    end
+
+    it 'is not refreshed by reuse' do
+      manager.fetch_or_create('tenant_a') { 'pool_a' }
+      age_insert('tenant_a', 10)
+
+      manager.get('tenant_a')
+      manager.fetch_or_create('tenant_a') { 'unused' }
+
+      expect(manager.created_within?('tenant_a', 5)).to(be(false))
+    end
+
+    it 'is false for an unknown tenant' do
+      expect(manager.created_within?('unknown', 5)).to(be(false))
+    end
+
+    it 'forgets a removed pool' do
+      manager.fetch_or_create('tenant_a') { 'pool_a' }
+      manager.remove('tenant_a')
+
+      expect(manager.created_within?('tenant_a', 5)).to(be(false))
+    end
+
+    # The reaper's timer path removes pools without the creation lock, so a
+    # replacement can be built between remove's pool delete and its insert-time
+    # delete. Remove forgets the insert time of the pool it removed, not the
+    # replacement's.
+    it "keeps a replacement's insert time when the pool it replaced is removed" do
+      manager.fetch_or_create('tenant_a') { 'pool_a' }
+      pools = manager.instance_variable_get(:@pools)
+      allow(pools).to(receive(:delete).and_wrap_original do |original, key|
+        original.call(key).tap { manager.fetch_or_create(key) { 'pool_a2' } }
+      end)
+
+      manager.remove('tenant_a')
+
+      expect(manager.peek('tenant_a')).to(eq('pool_a2'))
+      expect(manager.created_within?('tenant_a', 5)).to(be(true))
+    end
+
+    it 'starts over when a removed pool is built again' do
+      manager.fetch_or_create('tenant_a') { 'pool_a' }
+      age_insert('tenant_a', 10)
+      manager.remove('tenant_a')
+
+      manager.fetch_or_create('tenant_a') { 'pool_a2' }
+      expect(manager.created_within?('tenant_a', 5)).to(be(true))
+    end
+  end
+
   describe '#remove' do
     it 'removes a tracked pool' do
       manager.fetch_or_create('tenant_a') { 'pool_a' }

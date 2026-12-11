@@ -8,6 +8,15 @@ module Apartment
   # Complementary to ActiveRecord's ConnectionPool::Reaper which handles
   # intra-pool connection reaping — this handles inter-pool (tenant) eviction.
   class PoolReaper # rubocop:disable Metrics/ClassLength
+    # Seconds a pool stays protected after its insert while it has no connection
+    # yet: the window between building a pool and its creator's first checkout,
+    # normally microseconds to milliseconds. The limit is there to free a pool
+    # that is resolved and never checked out, which holds no connection; a
+    # creator slower than this to check out loses the protection, as before it
+    # existed. Fixed rather than configurable. See
+    # docs/designs/pool-admission-control.md (#530).
+    FIRST_CHECKOUT_GRACE = 5
+
     # Reap cadence (seconds) and the idle window (seconds) a pool must exceed
     # before it is eligible for idle eviction. Decoupled so a deployment can
     # reap frequently without shrinking the idle window. Exposed for
@@ -67,7 +76,7 @@ module Apartment
       loop do
         break if @pool_manager.total_pools < @max_total
 
-        skipped = { pinned: 0, in_use: 0, default: 0 }
+        skipped = { pinned: 0, in_use: 0, default: 0, pending: 0 }
         in_use_breakdown = { leased: 0, open_transaction: 0 }
         break unless evict_one_for_admission(incoming_tenant_key, skipped, in_use_breakdown)
       end
@@ -160,7 +169,8 @@ module Apartment
     end
 
     # Evict the single LRU evictable pool to make room for an incoming one,
-    # skipping the incoming key, the default tenant, and pinned/in-use pools.
+    # skipping the incoming key, the default tenant, and pinned, in-use, and
+    # pending pools.
     # Returns the evicted tenant key, or nil if nothing is evictable.
     #
     # Tallies protected candidates into +skipped+ instead of emitting a
@@ -179,7 +189,7 @@ module Apartment
 
         # Tallied, not silently skipped: a breach caused entirely by default
         # pools would otherwise report "nothing protected" beside a cap that
-        # could not be met. The three buckets plus the incoming key account
+        # could not be met. The four buckets plus the incoming key account
         # for every candidate the scan saw.
         if default_tenant_pool?(tenant)
           skipped[:default] += 1
@@ -187,7 +197,7 @@ module Apartment
         end
 
         pool = @pool_manager.peek(tenant)
-        if (reason = protection_reason(pool))
+        if (reason = protection_reason(pool, tenant))
           # Classify before counting either: a raise here reaches the rescue
           # below with neither tally moved, so the breakdown cannot fall short.
           kind = in_use_kind(pool) if reason == :in_use
@@ -268,20 +278,40 @@ module Apartment
     # protected. Used as a single guard for both eviction paths.
     def protected_pool?(tenant, eviction_reason:)
       pool = @pool_manager.peek(tenant)
-      return false unless (reason = protection_reason(pool))
+      return false unless (reason = protection_reason(pool, tenant))
 
       instrument_skip(reason: reason, tenant: tenant, eviction_reason: eviction_reason, pool: pool)
       true
     end
 
-    # Why this pool cannot be evicted right now (:pinned / :in_use), or nil when
-    # it can. Split out of protected_pool? so the admission scan can classify a
-    # candidate without paying for instrumentation — see evict_one_for_admission.
-    def protection_reason(pool)
+    # Why this pool cannot be evicted right now (:pinned / :in_use / :pending),
+    # or nil when it can. Split out of protected_pool? so the admission scan can
+    # classify a candidate without paying for instrumentation — see
+    # evict_one_for_admission.
+    #
+    # :pending is read before :in_use on purpose. Each reads the pool's
+    # connections separately, and the creator can adopt and lease its first
+    # connection between the two reads. Read the other way round, the first
+    # read saw no lease and the second saw a connection, so neither guard held
+    # and the pool was evicted mid-checkout. In this order a read that sees the
+    # connection falls through to the :in_use read, which sees it leased.
+    def protection_reason(pool, tenant)
       return :pinned if pool_pinned?(pool)
+      return :pending if awaiting_first_checkout?(pool, tenant)
       return :in_use if pool_in_use?(pool)
 
       nil
+    end
+
+    # A pool built moments ago with no connection yet: its creator has resolved
+    # it and not yet leased from it. Evicting it fails that first checkout, or
+    # takes back the connection the checkout is opening (#530). ActiveRecord
+    # adds a pool's first connection and leases it in one synchronized step, so
+    # the pool reads :in_use the moment it stops reading :pending. The insert
+    # time is checked first, so older candidates cost no connections read.
+    def awaiting_first_checkout?(pool, tenant)
+      @pool_manager.created_within?(tenant, FIRST_CHECKOUT_GRACE) &&
+        pool.respond_to?(:connections) && pool.connections.empty?
     end
 
     # Which kind of :in_use an admission candidate is, for cap_unmet's
