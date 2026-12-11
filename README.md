@@ -390,6 +390,8 @@ end
 
 `db:prepare` with any `VERSION` set leaves the tenants alone, with a line saying so. Under `db:prepare`, `VERSION` runs only the one pending migration it names and never reverts, while `apartment:migrate VERSION` moves the primary and every tenant to that version in either direction, so passing the value on could revert what `db:prepare` left alone. Unset `VERSION` and run `apartment:migrate` to migrate the tenants.
 
+That includes a `VERSION` an earlier task in the same process set in `ENV` and never restored: `db:prepare` then runs at most that one migration on the primary and skips the tenants. A task of your own that sets `ENV['VERSION']` (to call another migrate task, say) should restore it when it finishes.
+
 ### Parallel Migrations
 
 For applications with many schemas:
