@@ -1,6 +1,6 @@
 # Job tenant propagation: Active Job in core, a generator for Sidekiq
 
-Status: draft. Living doc, updated in place as the feature lands. Replaces the "Job Middleware" plan in [apartment-v4.md](apartment-v4.md#job-middleware), whose premise was wrong.
+Status: approved, not yet built. Living doc, updated in place as the feature lands. Replaces the "Job Middleware" plan in [apartment-v4.md](apartment-v4.md#job-middleware), whose premise was wrong.
 
 ## Summary
 
