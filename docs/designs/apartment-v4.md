@@ -47,7 +47,7 @@ Apartment v4 is a ground-up rewrite of the `ros-apartment` gem, replacing v3's t
 |-----------|---------|-----------|
 | Ruby | 3.3+ | 3.2 EOL April 2026 |
 | Rails | 8.1+ | Aligns with Rails support policy — 7.2 reached end-of-life 2026-08-09 and 8.0 stopped receiving bug fixes 2026-05-07; `migration_context` on `connection_pool` (not `connection`); no legacy connection handling shims |
-| Sidekiq | No constraint | Auto-detected at boot; works on 7+ and 8+ via `CurrentAttributes` |
+| Sidekiq | No constraint | Core never loads Sidekiq; `rails generate apartment:sidekiq` writes the app's middleware ([job-tenant-propagation.md](job-tenant-propagation.md)) |
 | PostgreSQL | 14+ | 13 and below EOL; schema-based tenancy baseline |
 | MySQL | 8.4+ | 8.0 EOL April 2026; 8.4 LTS supported through 2032 |
 
@@ -66,7 +66,7 @@ end
 Replaces `Thread.current[:apartment_adapter]`. Benefits:
 - Per-fiber store under `:fiber` isolation (each fiber gets its own attribute slot — required for fiber-aware servers like Falcon)
 - Auto-reset between requests by Rails
-- Natively propagated by Sidekiq 7+ and SolidQueue (job-runtime serialization, not in-process thread/fiber sharing)
+- Carried into jobs by Apartment's opt-in Active Job extension and the app's generated Sidekiq middleware, not by the job backends: Sidekiq carries a `CurrentAttributes` class only after `Sidekiq::CurrentAttributes.persist`, and Solid Queue and Active Job carry none ([job-tenant-propagation.md](job-tenant-propagation.md))
 
 **Caveats on isolation level and threads:**
 
@@ -559,41 +559,9 @@ Security model:
 
 ## Job Middleware
 
-### Core Mechanism
+Superseded by [job-tenant-propagation.md](job-tenant-propagation.md). The plan that stood here assumed Sidekiq 7+ and Solid Queue propagate `CurrentAttributes` natively. Neither does for `Apartment::Current`: Sidekiq carries a class only after `Sidekiq::CurrentAttributes.persist`, and restores it by plain assignment that skips `Tenant.switch`; Solid Queue and Active Job carry nothing. The planned `around_perform` fallback was also too late, because Active Job loads GlobalID arguments before it runs perform callbacks.
 
-`Apartment::Current.tenant` propagated via `ActiveSupport::CurrentAttributes`.
-
-### Sidekiq (7+)
-
-Sidekiq natively serializes/restores `CurrentAttributes`. Apartment ships a server middleware that reads the restored value and establishes the pool context:
-
-```ruby
-class Apartment::Jobs::SidekiqMiddleware
-  def call(worker, job, queue)
-    tenant = Apartment::Current.tenant
-    if tenant
-      Apartment::Tenant.switch(tenant) { yield }
-    else
-      yield
-    end
-  end
-end
-```
-
-Auto-registered via Railtie if Sidekiq is detected. No Sidekiq version constraint declared — works on 7+ and 8+.
-
-### SolidQueue
-
-Natively propagates `CurrentAttributes`. Same pattern — hook reads `Apartment::Current.tenant` and establishes pool context.
-
-### ActiveJob (Generic Fallback)
-
-For job backends that don't support `CurrentAttributes` natively, an `around_perform` callback serializes tenant into job metadata:
-
-```ruby
-# In ApplicationJob:
-include Apartment::Jobs::ActiveJobExtension
-```
+What ships instead: an opt-in Active Job extension in core (`config.active_job_tenant_propagation`), which covers every Active Job backend, and a `rails generate apartment:sidekiq` generator that writes client and server middleware for native Sidekiq jobs into the app.
 
 ### Custom Integrations
 
@@ -713,16 +681,6 @@ class Apartment::Railtie < Rails::Railtie
     end
   end
 
-  initializer "apartment.job_middleware" do
-    if defined?(Sidekiq)
-      Sidekiq.configure_server do |config|
-        config.server_middleware do |chain|
-          chain.add Apartment::Jobs::SidekiqMiddleware
-        end
-      end
-    end
-  end
-
   initializer "apartment.current_attributes" do
     ActiveSupport.on_load(:active_record) do
       Apartment::Current  # Ensure loaded for propagation
@@ -800,13 +758,9 @@ rails generate apartment:install
 # Creates config/initializers/apartment.rb with v4 config template
 ```
 
-## Backward Compatibility with apartment-sidekiq
+## Backward Compatibility with the Job Companions
 
-The upgrade guide (step 6) notes removing the `apartment-sidekiq` gem. Additional handling:
-
-- **Detection**: If `Apartment::Sidekiq` (from the old gem) is defined at boot, v4 logs a warning: "apartment-sidekiq is not needed with Apartment 4.x. Built-in Sidekiq middleware handles tenant propagation via CurrentAttributes. Remove apartment-sidekiq from your Gemfile."
-- **Job format compatibility**: Jobs enqueued with v3 + `apartment-sidekiq` store the tenant in `job["apartment"]`. v4's Sidekiq middleware checks for this key as a fallback if `Apartment::Current.tenant` is nil, enabling zero-downtime upgrades where old-format jobs are still in the queue during the transition.
-- **No conflict**: If both are loaded, v4's middleware takes precedence (registered later in the chain). The old gem's middleware becomes a no-op since the tenant is already set.
+Superseded by [job-tenant-propagation.md](job-tenant-propagation.md#companion-deprecation). `ros-apartment-sidekiq` and `ros-apartment-activejob` are deprecated for 4.x once a stable 4.0 ships their replacements, and stay supported on 3.x. At boot, v4 warns when either is bundled, and raises when `ros-apartment-activejob` is required with `config.active_job_tenant_propagation` on, because both would switch every job. The Active Job extension and the generated Sidekiq middleware read the companions' payload keys (`"tenant"` and `"apartment"`), so jobs queued before the upgrade keep their tenant.
 
 ## Notification Events
 
@@ -908,7 +862,7 @@ Checklist format in `docs/upgrading-to-v4.md`:
 3. **API changes**: `current_tenant` -> `current`, `reset!` -> `reset`, `tenant_names` -> `tenants_provider`
 4. **Initializer rewrite**: example v3 initializer -> equivalent v4 initializer
 5. **Elevator changes**: same classes, optional `config.elevator` auto-insertion
-6. **Job middleware**: remove `apartment-sidekiq` gem, built-in now
+6. **Jobs**: replace `ros-apartment-activejob` with `config.active_job_tenant_propagation = true`, and `ros-apartment-sidekiq` with `rails generate apartment:sidekiq`
 7. **Rake -> Thor**: `rake apartment:migrate` still works, `apartment migrate` preferred
 8. **Excluded models**: no change required
 9. **Test updates**: helpers referencing v3 internals
