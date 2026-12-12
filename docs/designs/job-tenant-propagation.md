@@ -8,7 +8,7 @@ Status: draft. Living doc, updated in place as the feature lands. Replaces the "
 - **Native Sidekiq jobs get a generator, not core code.** `rails generate apartment:sidekiq` writes a client and server middleware pair into the app, which owns and edits it from then on. Core never loads Sidekiq. See [Sidekiq generator](#sidekiq-generator).
 - **Both companion gems are deprecated for 4.x**, once a stable 4.0 ships these replacements. On 3.x they stay the supported path and keep getting fixes; nothing is yanked. See [Companion deprecation](#companion-deprecation).
 - **Nothing changes for an app that does not opt in.** Apps that pass the tenant as a job argument and switch inside `perform` keep working as they do on v3 without a companion.
-- **Queued jobs survive the upgrade.** Core reads the companions' payload keys (`"tenant"` for Active Job, `"apartment"` for Sidekiq), so jobs enqueued before the switch keep their tenant.
+- **Queued jobs survive the upgrade.** The extension reads `ros-apartment-activejob`'s `"tenant"` key and the generated middleware reads `ros-apartment-sidekiq`'s `"apartment"` key, so jobs enqueued before the switch keep their tenant.
 - **Verified safe:** the extension's behaviour is the 1.1.0 module's, which was reproduced and probed against Rails 8.1.4.1 with ros-apartment 4.0.0.alpha15 (test adapter with and without a block, inline `perform_now`, GlobalID arguments, deferred enqueue, `retry_on`).
 
 ## Contents
@@ -100,20 +100,19 @@ Status: draft. Living doc, updated in place as the feature lands. Replaces the "
 - **Already current** (`Apartment::Current.tenant.to_s == t.to_s`): call `super` unchanged, so a job that arrives in its tenant is not switched twice.
 - **Otherwise:** `Apartment::Tenant.switch(t) { super }`.
 
-**The class-level `execute` switches too, with the same rules.** Its only job is to restore the caller's tenant after an inline job run outside an executor: the fresh executor's completion clears `Current`, and the switch's `ensure` puts the caller's tenant back. The tenant the job runs in is always `perform_now`'s.
+**The class-level `execute` restores the caller's state; it does not switch.** Its only job is the inline case outside an executor: the fresh executor's completion clears `Current` out from under the caller. So `execute` snapshots all four `Apartment::Current` attributes (`tenant`, `previous_tenant`, `tenant_override`, `migrating`) before `super` and assigns them back in an `ensure`, for every job whatever its captured tenant. `perform_now`'s rules cannot do this: their nil and already-current branches, and `with_default_tenant`'s fast path, call `super` with no restore scope, so the commonest inline case (`switch("acme") { MyJob.perform_later }` with the inline adapter) would leave the caller with no tenant. Under a backend's executor the restore is a no-op. The tenant the job runs in is always `perform_now`'s. `execute` is a class method, so its override is a nested module prepended to `ActiveJob::Base.singleton_class` in the same `on_load` block.
 
 **What this fixes relative to 1.1.0:**
 
 - **Strict mode:** 1.1.0 stamped `Tenant.current`, so a job created outside a tenant carried the default and raised on the block switch. Nil-means-untouched and `with_default_tenant` remove both raises.
+- **Caller state after an inline job:** 1.1.0's `execute` switch restored only `Current.tenant`; the snapshot puts back `tenant_override`, `migrating`, and `previous_tenant` too.
 - **v3 branch:** gone. Core is v4-only, so the `defined?(Apartment::Current)` guard and the v3 connection hazard it avoided do not apply.
-
-**Not changed from 1.1.0:** after an inline job outside an executor, the `execute` switch restores only `Current.tenant`; `tenant_override`, `migrating`, and `previous_tenant` are not put back. Accepted as before; recorded in [Risks and follow-ups](#risks-and-follow-ups).
 
 **Zeitwerk.** `activejob` is not a gemspec dependency. The module must not reference `ActiveJob` constants at load, because a host app with `eager_load = true` and no Active Job eager-loads every file under `lib/apartment/` (`spec/unit/zeitwerk_eager_load_spec.rb`).
 
 ## Settings and boot checks
 
-**`config.active_job_tenant_propagation`**, default `false`. When true, the Railtie's `after_initialize` (where `activate!` already runs, after `config/initializers/apartment.rb`) registers `ActiveSupport.on_load(:active_job) { prepend Apartment::Jobs::ActiveJobExtension }`. `on_load` runs the block immediately when Active Job has already loaded, so load order does not matter. The `apartment:install` template lists the setting, commented out, with one line on what it does.
+**`config.active_job_tenant_propagation`**, default `false`. When true, the Railtie's `after_initialize` (where `activate!` already runs, after `config/initializers/apartment.rb`) registers `ActiveSupport.on_load(:active_job) { prepend Apartment::Jobs::ActiveJobExtension }`, outside the `rescue ActiveRecord::NoDatabaseError` that wraps `activate!` there, so a boot without a database does not skip it. `on_load` runs the block immediately when Active Job has already loaded, so load order does not matter. The `apartment:install` template lists the setting, commented out, with one line on what it does.
 
 **Boot checks for the companions**, in the same `after_initialize`:
 
@@ -131,17 +130,18 @@ Status: draft. Living doc, updated in place as the feature lands. Replaces the "
 
 **`rails generate apartment:sidekiq`** writes `config/initializers/apartment_sidekiq.rb`, beside the existing `apartment:install` generator (`lib/generators/apartment/`). The file holds the two middleware classes and their registration; the app owns it.
 
+**The client middleware decides who owns a job, at push time; the server middleware obeys the payload.** That keeps one owner per job without the server having to guess.
+
 **Client middleware** (registered in both `configure_client` and `configure_server`, since jobs enqueue jobs):
 
-- **Skip an Active Job job** (`job["wrapped"]` present) when `Apartment.config.active_job_tenant_propagation` is on: the extension owns it. When the setting is off, the middleware handles it like any other job, as the companion did.
+- **Skip an Active Job job** when `Apartment.config.active_job_tenant_propagation` is on: the extension owns it. Identify it by `job["class"]`, which is `Sidekiq::ActiveJob::Wrapper` (Sidekiq's own adapter) or `ActiveJob::QueueAdapters::SidekiqAdapter::JobWrapper` (Rails' former adapter, which Sidekiq keeps as an alias for queued jobs). Not by `job["wrapped"]`: native wrappers set that key too, so the Web UI shows the inner class. When the setting is off, the middleware handles an Active Job job like any other, as the companion did.
 - **Stamp `job["apartment"]`** with `Apartment::Current.tenant`, only when it is non-nil, and only when the key is absent.
 
 **Server middleware** (registered before `Sidekiq::Batch::Server` when that is defined, as the companion did):
 
-- **Skip an Active Job job** under the same condition.
-- **Run by the same rules as the extension:** no key or nil, run unchanged; the default tenant, `with_default_tenant`; otherwise `Tenant.switch`.
+- **Act on the key, not the job type:** no key or nil, run unchanged; the default tenant, `with_default_tenant`; otherwise `Tenant.switch`. With the setting on, a new Active Job job never carries the key, because the client skipped it.
 
-**`"apartment"` is the companion's key**, so a job it enqueued is switched correctly by the generated server middleware after the swap.
+**`"apartment"` is the companion's key**, so every job it queued is switched correctly after the swap, including Active Job jobs: under `ros-apartment-sidekiq` alone, an Active Job job's tenant lives only in Sidekiq's job hash, which Active Job's `deserialize` never sees. The extension then reads no `"tenant"` and runs the job unchanged inside the middleware's tenant. An app that used `ros-apartment-sidekiq` with Active Job on Sidekiq therefore needs the generated middleware, or a drained queue, before it removes the companion, even when it has no native jobs; the companion's boot warning already points at the generator.
 
 **Generator output** mentions removing `ros-apartment-sidekiq` from the Gemfile when it is present, and that a later version of the template is applied by re-running the generator.
 
@@ -156,7 +156,7 @@ Status: draft. Living doc, updated in place as the feature lands. Replaces the "
 ## Docs to change
 
 - **`README.md`**, the job section (around line 486): replace the companion list and the 1.0.1 caveat with the setting and the generator; keep the companions for 3.x.
-- **`docs/upgrading-to-v4.md`**, Step 5: replace "pass the tenant and switch in `perform`" as the primary advice with the setting and the generator. Keep the explicit pattern as an option, with the record-argument caveat.
+- **`docs/upgrading-to-v4.md`**, Step 5: replace "pass the tenant and switch in `perform`" as the primary advice with the setting and the generator. Keep the explicit pattern as an option, with the record-argument caveat. Say that an app leaving `ros-apartment-sidekiq` runs the generator, or drains its queue first, even if all its jobs are Active Job jobs.
 - **`docs/testing.md`**, the job bullet (around line 94): with the setting on, the block form of `perform_enqueued_jobs` keeps the tenant; describe the remaining gap only.
 - **`docs/designs/apartment-v4.md`**: correct the native-propagation claims (Core section, Job Middleware, the Railtie's `job_middleware` initializer, Backward Compatibility with apartment-sidekiq) and point here. Done in the PR that adds this doc.
 - **`CHANGELOG.md`**: the setting, the generator, the boot checks.
@@ -166,7 +166,8 @@ Status: draft. Living doc, updated in place as the feature lands. Replaces the "
 **Unit (`spec/unit/`, test adapter, no database):**
 
 - **Capture:** `MyJob.new` inside a switch carries the tenant; outside one carries nil; inside `with_default_tenant` carries the default.
-- **Paths:** `perform_enqueued_jobs` with and without a block, inline `perform_now` inside a different tenant, and the caller's tenant restored afterwards.
+- **Paths:** `perform_enqueued_jobs` with and without a block, inline `perform_now` inside a different tenant.
+- **Caller restore through `execute`** (`ActiveJob::Base.execute(job.serialize)` outside an executor): a job whose tenant differs from the caller's, matches it, is the default, and is nil; each leaves the caller's four `Current` attributes as they were, including a non-nil `tenant_override`.
 - **Deferred enqueue:** `perform_all_later`, and `enqueue_after_transaction_commit`, from inside a switch that exits before the push.
 - **Retries:** `retry_on` re-enqueues with the captured tenant.
 - **Strict mode:** jobs captured with nil and with the default both run without raising.
@@ -175,7 +176,7 @@ Status: draft. Living doc, updated in place as the feature lands. Replaces the "
 
 **Integration (`spec/integration/v4/`, SQLite and PostgreSQL):** a GlobalID argument loads from the job's tenant, the companion's widget test ported: the default and a tenant each hold record id 1 with different names.
 
-**Generator:** the template renders and the file lands. Whether the generated middleware is exercised against the real `sidekiq` gem (a `require: false` development dependency) or by calling `#call` directly is the builder's call.
+**Generator:** the template renders and the file lands. The middleware cases: a native job stamped and switched; an Active Job job skipped by the client with the setting on, stamped with it off; a native job carrying `"wrapped"` still stamped; an Active Job job carrying only `"apartment"` (queued by the companion) switched by the server. Whether the generated middleware is exercised against the real `sidekiq` gem (a `require: false` development dependency) or by calling `#call` directly is the builder's call.
 
 **Unchanged:** `spec/unit/zeitwerk_eager_load_spec.rb` passes with the new file present.
 
@@ -183,7 +184,6 @@ Status: draft. Living doc, updated in place as the feature lands. Replaces the "
 
 - **A job whose tenant was deleted** fails with the adapter's error and is retried by the backend (acts_as_tenant reported 25 Sidekiq retries over three weeks for the same case). Follow-up: raise a typed error the job's own `discard_on`/`retry_on` can handle, as acts_as_tenant 2.3.0 does (`TenantNotFound < ActiveJob::DeserializationError`). Two constraints for that work. It must be raised inside `perform_now`'s rescue scope, or the job's handlers never see it. And it should reuse the elevator's positive classification (`failsafe_error_classes` and `tenant_container_gone?`) rather than pre-check `Tenant.valid?`, whose miss-triggered rebuild is rate-limited to once per 5 s, so a tenant created in another process seconds earlier can read as missing.
 - **PostgreSQL with `public` in `persistent_schemas`:** a dropped tenant's job resolves tables through `public` instead of failing. Pre-existing for any code that switches into a dropped tenant; not made worse here.
-- **Inline jobs outside an executor** lose `tenant_override` and `migrating` afterwards (carried from 1.1.0).
 - **Rails 8.2's `ActiveJob::Attributes`** (main only today) would let the extension declare `attribute :tenant` instead of overriding `serialize` and `deserialize`, and survive continuation resumes. Revisit when 8.2 enters the support matrix.
 
 ## Decided here, and left to the builder
@@ -196,7 +196,8 @@ Status: draft. Living doc, updated in place as the feature lands. Replaces the "
 - **Module name** `Apartment::Jobs::ActiveJobExtension`, prepended (not included), as both peer gems do.
 - **Capture `Current.tenant`, not `Tenant.current`**; nil means run unchanged; default means `with_default_tenant`.
 - **Raise** when the setting is on and `ros-apartment-activejob` is loaded; **warn** in the other boot-check rows.
-- **Generated Sidekiq middleware defers Active Job jobs** to the extension only when the setting is on.
+- **`execute` restores the caller's four `Current` attributes by snapshot**, rather than switching by `perform_now`'s rules.
+- **Generated Sidekiq middleware defers Active Job jobs** to the extension only when the setting is on. The client makes that call at push time, identifying Active Job by the wrapper class; the server switches whenever `"apartment"` is present, so Active Job jobs the companion queued keep their tenant.
 - **No new `ros-apartment-sidekiq` release**; a bounded dependency would not reach apps pinned to 1.2.0.
 
 **Left to the builder:** how the generated middleware is tested; whether the job docs live in a new `docs/jobs.md` or in the README; the exact wording of warnings and generator output.
