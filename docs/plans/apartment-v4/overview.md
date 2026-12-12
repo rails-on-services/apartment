@@ -125,6 +125,8 @@ Phase 8: Docs & Upgrade
 
 **Produces:** Jobs enqueued in a tenant context execute in that same tenant context. Zero-config for Sidekiq 7+ and SolidQueue.
 
+**Superseded** by [job-tenant-propagation.md](../../designs/job-tenant-propagation.md): no backend propagates `Apartment::Current` natively, so the Sidekiq middleware, Solid Queue hook, and `around_perform` fallback above are replaced by an opt-in Active Job extension in core and a `rails generate apartment:sidekiq` generator.
+
 ---
 
 ### Phase 6: CLI & Generator
