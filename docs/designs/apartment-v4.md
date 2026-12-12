@@ -760,7 +760,7 @@ rails generate apartment:install
 
 ## Backward Compatibility with the Job Companions
 
-Superseded by [job-tenant-propagation.md](job-tenant-propagation.md#companion-deprecation). `ros-apartment-sidekiq` and `ros-apartment-activejob` are deprecated for 4.x once a stable 4.0 ships their replacements, and stay supported on 3.x. At boot, v4 warns when either is bundled, and raises when `ros-apartment-activejob` is bundled with `config.active_job_tenant_propagation` on, because both would switch every job. The Active Job extension and the generated Sidekiq middleware read the companions' payload keys (`"tenant"` and `"apartment"`), so jobs queued before the upgrade keep their tenant.
+Superseded by [job-tenant-propagation.md](job-tenant-propagation.md#companion-deprecation). `ros-apartment-sidekiq` and `ros-apartment-activejob` are deprecated for 4.x once a stable 4.0 ships their replacements, and stay supported on 3.x. At boot, v4 warns when either is bundled, and raises when `ros-apartment-activejob` is required with `config.active_job_tenant_propagation` on, because both would switch every job. The Active Job extension and the generated Sidekiq middleware read the companions' payload keys (`"tenant"` and `"apartment"`), so jobs queued before the upgrade keep their tenant.
 
 ## Notification Events
 
