@@ -1,0 +1,50 @@
+# frozen_string_literal: true
+
+# Reproduces, without booting a Rails::Application, the two hooks a booted
+# Rails 8.1 application installs around every Active Job run:
+#
+# - activejob's railtie, initializer "active_job.set_reloader_hook", wraps
+#   ActiveJob::Base.execute in app.reloader.wrap;
+# - activesupport's railtie, initializer "active_support.reset_execution_context",
+#   pushes the execution context when the executor runs, and clears every
+#   CurrentAttributes instance and pops the context when it completes.
+#
+# Outside a Rails test case ExecutionContext.nestable is false, so the push
+# discards the caller's CurrentAttributes instead of stacking them: this is the
+# "no executor active" case (the inline and async adapters, a rake task, the
+# block form of perform_enqueued_jobs). Wrapping the call in executor.wrap stands
+# in for a backend such as Sidekiq or Solid Queue, which runs each job inside the
+# application's executor, so the reloader wrap around execute is a no-op.
+module ActiveJobSupport
+  EXECUTOR = Class.new(ActiveSupport::Executor).tap do |executor|
+    executor.to_run { ActiveSupport::ExecutionContext.push }
+    executor.to_complete do
+      ActiveSupport::CurrentAttributes.clear_all
+      ActiveSupport::ExecutionContext.pop
+    end
+  end
+
+  RELOADER = Class.new(ActiveSupport::Reloader).tap { |reloader| reloader.executor = EXECUTOR }
+
+  class << self
+    def install!
+      return if ::ActiveJob::Base <= Apartment::Jobs::ActiveJobExtension
+
+      ActiveSupport.on_load(:active_job) do
+        prepend(Apartment::Jobs::ActiveJobExtension)
+
+        self.queue_adapter = :test
+        self.logger = Logger.new(nil)
+      end
+      ::ActiveJob::Callbacks.singleton_class.set_callback(:execute, :around, prepend: true) do |_, inner|
+        RELOADER.wrap { inner.call }
+      end
+    end
+
+    def executor = EXECUTOR
+
+    def enqueued_jobs
+      ::ActiveJob::Base.queue_adapter.enqueued_jobs
+    end
+  end
+end
