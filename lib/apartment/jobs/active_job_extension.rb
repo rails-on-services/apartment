@@ -12,6 +12,33 @@ module Apartment
     # loads this file. ros-apartment-activejob defines Apartment::ActiveJob,
     # which is why this module lives under a different name.
     module ActiveJobExtension
+      # ActiveJob::Base.execute is how every backend, and the inline, async, and
+      # test adapters, run a job. It restores the caller rather than switching:
+      # the tenant a job runs in is always perform_now's. Outside an executor
+      # (the inline and async adapters, the block form of perform_enqueued_jobs,
+      # a rake task) Rails runs the job in a fresh execution context, which
+      # discards the caller's Apartment::Current without a reset, so the caller
+      # would come back with no tenant and none of the other three attributes.
+      # Inside a backend's executor nothing was discarded and the restore does
+      # nothing.
+      module ClassMethods
+        def execute(job_data)
+          snapshot = Apartment::Tenant.capture_current
+          begin
+            super
+          ensure
+            Apartment::Tenant.restore_current(snapshot)
+          end
+        end
+      end
+
+      # execute is a class method, so it needs the singleton class; prepending
+      # here keeps both halves in the one on_load block that installs this.
+      def self.prepended(base)
+        super
+        base.singleton_class.prepend(ClassMethods)
+      end
+
       # Capture now rather than at enqueue: Rails can push the job later, when
       # the surrounding transaction commits (enqueue_after_transaction_commit,
       # perform_all_later), by which time the caller may have left the tenant.

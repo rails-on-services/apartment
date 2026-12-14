@@ -215,5 +215,146 @@ if active_job_loaded
         expect(Apartment::Current.tenant).to(be_nil)
       end
     end
+
+    # Outside an executor, Rails swaps the caller's Apartment::Current for a
+    # fresh instance around the job and discards it afterwards
+    # (ActiveJobSupport), so an inline execute would hand the caller back with
+    # no tenant and none of the other three attributes.
+    describe 'restoring the caller around execute' do
+      def caller_state
+        current = Apartment::Current
+        { tenant: current.tenant, previous_tenant: current.previous_tenant,
+          tenant_override: current.tenant_override, migrating: current.migrating }
+      end
+
+      # Runs the block as a caller in 'globex' that has set the other three
+      # attributes, and returns that caller's state before and after the block.
+      def as_caller
+        Apartment::Tenant.switch('globex') do
+          Apartment::Current.previous_tenant = 'initech'
+          Apartment::Current.tenant_override = %w[x y]
+          Apartment::Current.migrating = true
+          before = caller_state
+          yield
+          [before, caller_state]
+        end
+      end
+
+      def job_in(tenant)
+        case tenant
+        when nil then job_class.new
+        when :default then Apartment::Tenant.with_default_tenant { job_class.new }
+        else created_in(tenant)
+        end
+      end
+
+      {
+        'a job in another tenant' => 'acme',
+        "a job in the caller's tenant" => 'globex',
+        'a default job' => :default,
+        'a nil job' => nil,
+      }.each do |description, tenant|
+        it "restores the caller after #{description}" do
+          payload = job_in(tenant).serialize
+
+          before, after = as_caller { ActiveJob::Base.execute(payload) }
+
+          expect(after).to(eq(before))
+        end
+      end
+
+      it 'restores the caller when the job raises' do
+        failing_class = stub_const('FailingSpecJob', Class.new(job_class) do
+          def perform = raise('job failed')
+        end)
+        payload = created_in('acme', failing_class).serialize
+
+        before, after = as_caller do
+          expect { ActiveJob::Base.execute(payload) }.to(raise_error(RuntimeError, 'job failed'))
+        end
+
+        expect(after).to(eq(before))
+      end
+
+      it 'restores tenant_override when the caller has no tenant' do
+        payload = created_in('acme').serialize
+
+        override = Apartment::Tenant.with_tenants('x', 'y') do
+          ActiveJob::Base.execute(payload)
+          Apartment::Current.tenant_override
+        end
+
+        expect(override).to(eq(%w[x y]))
+      end
+
+      it 'returns an inline outer job to its tenant after an inner inline job' do
+        inner_payload = created_in('globex').serialize
+        log = seen
+        outer_class = stub_const('OuterSpecJob', Class.new(job_class) do
+          define_method(:perform) do
+            ActiveJob::Base.execute(inner_payload)
+            log << Apartment::Current.tenant
+          end
+        end)
+
+        ActiveJob::Base.execute(created_in('acme', outer_class).serialize)
+
+        expect(seen).to(eq(%w[globex acme]))
+      end
+
+      describe 'with :switch callbacks' do
+        let(:log) { [] }
+        let(:callback_adapter_class) do
+          stub_const('JobCallbackAdapter', Class.new(Apartment::Adapters::AbstractAdapter))
+        end
+
+        # Callbacks are instance_exec'd on the adapter, so they reach the log
+        # through a local.
+        before do
+          entries = log
+          Apartment.adapter = callback_adapter_class.new({})
+          callback_adapter_class.set_callback(:switch, :before) { entries << [:before, Apartment::Current.tenant] }
+          callback_adapter_class.set_callback(:switch, :after) { entries << [:after, Apartment::Current.tenant] }
+        end
+
+        # The stubbed class outlives the example among AbstractAdapter.descendants.
+        after { callback_adapter_class.reset_callbacks(:switch) }
+
+        # The fresh executor drops the caller's Current without a reset, so
+        # nothing leaves 'globex' on the way in; the job enters and leaves
+        # 'acme'; then the caller is re-entered, as a block switch's exit does.
+        it "re-enters the caller's tenant through the :switch callbacks" do
+          payload = created_in('acme').serialize
+
+          during = Apartment::Tenant.switch('globex') do
+            log.clear
+            ActiveJob::Base.execute(payload)
+            log.dup
+          end
+
+          expect(during).to(eq([[:before, nil], [:after, 'acme'], [:before, 'acme'], [:after, nil],
+                                [:before, nil], [:after, 'globex']]))
+        end
+
+        # A backend runs the job inside the application's executor, so the
+        # caller's Current survives and the job's own switch restores it. The
+        # caller enters its tenant inside the wrap, as a backend's middleware
+        # does, because the wrap's to_run clears Current too.
+        it 'leaves the caller alone inside an executor' do
+          payload = created_in('acme').serialize
+
+          during = ActiveJobSupport.executor.wrap do
+            Apartment::Tenant.switch('globex') do
+              log.clear
+              ActiveJob::Base.execute(payload)
+              log.dup
+            end
+          end
+
+          expect(seen).to(eq(['acme']))
+          expect(during).to(eq([[:before, 'globex'], [:after, 'acme'], [:before, 'acme'], [:after, 'globex']]))
+        end
+      end
+    end
   end
 end

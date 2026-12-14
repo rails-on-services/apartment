@@ -70,6 +70,39 @@ module Apartment
         [result, release]
       end
 
+      # The four Apartment::Current attributes, for #restore_current. Active
+      # Job's inline execute brackets a job with the pair: outside an executor,
+      # Rails runs the job in a fresh execution context and discards it
+      # afterwards, which hands the caller back a Current with nothing set.
+      #
+      # @api private
+      # @return [Hash{Symbol => Object}]
+      def capture_current
+        { tenant: Current.tenant, previous_tenant: Current.previous_tenant,
+          tenant_override: Current.tenant_override, migrating: Current.migrating }
+      end
+
+      # Puts back what #capture_current returned. A changed tenant is re-entered
+      # inside the :switch callbacks, as a block switch's exit does, so state a
+      # callback sets on entering a tenant (a Time.zone, a log context) matches
+      # the caller again; the assignment repeats in an ensure so a raising
+      # callback cannot leave the wrong tenant current. When the tenant is
+      # unchanged, the four are assigned without callbacks, which puts back any
+      # of the other three that changed.
+      #
+      # @api private
+      # @return [nil]
+      def restore_current(snapshot)
+        return assign_current(snapshot) if Current.tenant.to_s == snapshot[:tenant].to_s
+
+        begin
+          run_switch_callbacks(switch_callbacks?) { assign_current(snapshot) }
+        ensure
+          assign_current(snapshot)
+        end
+        nil
+      end
+
       # Direct switch without block. Discouraged — prefer switch with block.
       #
       # When an :after callback leaves another tenant current, the previous
@@ -569,6 +602,14 @@ module Apartment
       ensure
         Current.tenant = previous
         Current.previous_tenant = previous_tenant
+      end
+
+      def assign_current(snapshot)
+        Current.tenant = snapshot[:tenant]
+        Current.previous_tenant = snapshot[:previous_tenant]
+        Current.tenant_override = snapshot[:tenant_override]
+        Current.migrating = snapshot[:migrating]
+        nil
       end
 
       def adapter
