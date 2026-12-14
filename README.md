@@ -481,12 +481,25 @@ class TenantJob < ApplicationJob
 end
 ```
 
-For automatic tenant propagation:
+To run every Active Job job in the tenant it was created in, turn on `active_job_tenant_propagation` (off by default):
 
-- [apartment-sidekiq](https://github.com/rails-on-services/apartment-sidekiq)
-- [apartment-activejob](https://github.com/rails-on-services/apartment-activejob)
+```ruby
+Apartment.configure do |config|
+  config.active_job_tenant_propagation = true
+end
+```
 
-With this gem's v4 on Rails 8.1, `ros-apartment-activejob` 1.0.1 can lose the tenant: a job performed through the test adapter's `perform_enqueued_jobs` runs with no tenant set. The cause is that the job's tenant is set before Rails starts its executor, so any adapter that calls `ActiveJob::Base.execute` with no executor active is likely affected too. Sidekiq and Solid Queue already run jobs inside the executor and keep the tenant. Where the tenant is lost, until a fixed release, pass the tenant as an argument and switch inside `perform` as above, and load records inside the switch rather than passing them as arguments: Active Job loads record arguments before `perform` runs, so they would load from the default tenant. Jobs on Sidekiq or Solid Queue can keep passing records.
+It covers the app's own jobs, `deliver_later` mail, and Active Storage's jobs, on every Active Job backend: Solid Queue, GoodJob, Sidekiq's Active Job adapter, and the test, inline, and async adapters. Retries keep the tenant, and record arguments load from the job's tenant. A job created outside any tenant is not switched.
+
+For native Sidekiq jobs, generate a middleware pair that your app owns:
+
+```bash
+rails generate apartment:sidekiq
+```
+
+It writes `config/initializers/apartment_sidekiq.rb`, which stamps the tenant on each job when it is pushed and switches into it around the job. With the setting on, it leaves Active Job jobs to the setting.
+
+On 4.x these replace `ros-apartment-activejob` and `ros-apartment-sidekiq`; on 3.x the companion gems remain the supported path. The [upgrading guide](docs/upgrading-to-v4.md#step-5-update-background-jobs) covers moving off either one.
 
 A job that forgets to switch runs in the default tenant — for `Rails.cache` and
 other `Tenant.current`-derived resources that silently contaminate another

@@ -148,12 +148,13 @@ if railtie_loaded
       end
     end
 
-    # The examples above call the predicate directly, so they would still pass
-    # if the after_initialize hook read IsolatedExecutionState again. Boot a
-    # real Rails application, where Rails applies the configured level only
-    # after this Railtie's hook has run.
-    describe 'isolation level warning when a Rails application boots' do
-      let(:app_dir) { Dir.mktmpdir('apartment_isolation_app') }
+    # Boots a minimal Rails application in a subprocess, so each example runs
+    # the Railtie's hooks in Rails' own order in a fresh process. The strings are
+    # spliced into boot.rb: requires after the Rails railties, app_config into
+    # the Application class, apartment_config into its Apartment.configure
+    # block, before_boot ahead of initialize!, and after_boot after it.
+    shared_context 'with a Rails application in a subprocess' do
+      let(:app_dir) { Dir.mktmpdir('apartment_boot_app') }
 
       before do
         require('sqlite3')
@@ -163,31 +164,33 @@ if railtie_loaded
 
       after { FileUtils.rm_rf(app_dir) }
 
-      def boot(isolation_level)
-        setting = isolation_level ? "config.active_support.isolation_level = #{isolation_level.inspect}" : ''
+      def boot_app(requires: '', app_config: '', apartment_config: '', before_boot: '', after_boot: '')
         File.write(File.join(app_dir, 'boot.rb'), <<~RUBY)
           $LOAD_PATH.unshift(#{File.expand_path('../../lib', __dir__).inspect})
           require 'rails'
           require 'active_record/railtie'
+          #{requires}
           require 'apartment'
           require 'apartment/railtie'
 
-          class IsolationApp < Rails::Application
+          class BootApp < Rails::Application
             config.root = __dir__
             config.eager_load = false
             config.logger = Logger.new(nil)
-            #{setting}
+            #{app_config}
             initializer('apartment.test_config', before: :load_config_initializers) do
               Apartment.configure do |c|
                 c.tenant_strategy = :database_name
                 c.tenants_provider = -> { [] }
                 c.default_tenant = 'default'
+                #{apartment_config}
               end
             end
           end
 
+          #{before_boot}
           Rails.application.initialize!
-          puts "isolation_level=\#{ActiveSupport::IsolatedExecutionState.isolation_level}"
+          #{after_boot}
         RUBY
         FileUtils.mkdir_p(File.join(app_dir, 'config'))
         File.write(File.join(app_dir, 'config/database.yml'),
@@ -196,6 +199,23 @@ if railtie_loaded
         raise("boot failed:\n#{output}") unless status.success?
 
         output
+      end
+    end
+
+    # The examples above call the predicate directly, so they would still pass
+    # if the after_initialize hook read IsolatedExecutionState again. Boot a
+    # real Rails application, where Rails applies the configured level only
+    # after this Railtie's hook has run.
+    describe 'isolation level warning when a Rails application boots' do
+      include_context 'with a Rails application in a subprocess'
+
+      def boot(isolation_level)
+        boot_app(
+          app_config: isolation_level ? "config.active_support.isolation_level = #{isolation_level.inspect}" : '',
+          after_boot: <<~'RUBY'
+            puts "isolation_level=#{ActiveSupport::IsolatedExecutionState.isolation_level}"
+          RUBY
+        )
       end
 
       it 'does not warn in an application that sets :fiber' do
@@ -210,6 +230,84 @@ if railtie_loaded
 
         expect(output).to(include('isolation_level=thread'))
         expect(output).to(include('[Apartment] WARNING: ActiveSupport isolation_level is :thread'))
+      end
+    end
+
+    describe '.check_job_companions!' do
+      let(:activejob_bundled) { { 'ros-apartment-activejob' => instance_double(Gem::Specification) } }
+      let(:sidekiq_bundled) { { 'ros-apartment-sidekiq' => instance_double(Gem::Specification) } }
+      let(:activejob_warning) do
+        include('ros-apartment-activejob', 'deprecated', 'active_job_tenant_propagation = true').and(match(/remove/i))
+      end
+
+      def check(loaded_specs, propagation: false)
+        config = Apartment::Config.new
+        config.active_job_tenant_propagation = propagation
+        Apartment::Railtie.check_job_companions!(config, loaded_specs: loaded_specs)
+      end
+
+      context 'when ros-apartment-activejob is required' do
+        before { stub_const('Apartment::ActiveJob', Module.new) }
+
+        it 'raises with the setting on, naming the gem and the setting' do
+          expect { check(activejob_bundled, propagation: true) }
+            .to(raise_error(Apartment::ConfigurationError) do |error|
+              expect(error.message).to(include('ros-apartment-activejob', 'active_job_tenant_propagation'))
+            end)
+        end
+
+        it 'warns with the setting off, without raising' do
+          expect { check(activejob_bundled) }.to(output(activejob_warning).to_stderr)
+        end
+      end
+
+      it 'warns when ros-apartment-activejob is bundled but not required, even with the setting on' do
+        expect { check(activejob_bundled, propagation: true) }.to(output(activejob_warning).to_stderr)
+      end
+
+      it 'warns when ros-apartment-sidekiq is bundled, naming the generator' do
+        expect { check(sidekiq_bundled) }
+          .to(output(include('ros-apartment-sidekiq', 'deprecated', 'rails generate apartment:sidekiq')).to_stderr)
+      end
+
+      it 'says nothing when neither companion is bundled' do
+        expect { check({}, propagation: true) }.not_to(output.to_stderr)
+      end
+    end
+
+    # The wiring runs in after_initialize, beside activate!, so only a real boot
+    # shows it lands outside the NoDatabaseError rescue and that on_load reaches
+    # ActiveJob::Base whenever it loads.
+    describe 'job wiring when a Rails application boots' do
+      include_context 'with a Rails application in a subprocess'
+
+      let(:report) do
+        <<~'RUBY'
+          puts "extension=#{ActiveJob::Base.ancestors.count(Apartment::Jobs::ActiveJobExtension)}"
+          puts "class_methods=#{ActiveJob::Base.singleton_class.include?(Apartment::Jobs::ActiveJobExtension::ClassMethods)}"
+        RUBY
+      end
+
+      def boot_with_jobs(propagation, before_boot: '')
+        boot_app(requires: "require 'active_job/railtie'",
+                 apartment_config: "c.active_job_tenant_propagation = #{propagation}",
+                 before_boot: before_boot, after_boot: report)
+      end
+
+      it 'leaves ActiveJob::Base alone with the setting off' do
+        expect(boot_with_jobs(false)).to(include('extension=0', 'class_methods=false'))
+      end
+
+      it 'prepends the extension and its class methods with the setting on' do
+        expect(boot_with_jobs(true)).to(include('extension=1', 'class_methods=true'))
+      end
+
+      it 'prepends them when the database is missing at boot' do
+        output = boot_with_jobs(
+          true, before_boot: 'Apartment.define_singleton_method(:activate!) { raise(ActiveRecord::NoDatabaseError) }'
+        )
+
+        expect(output).to(include('Database not found', 'extension=1', 'class_methods=true'))
       end
     end
 

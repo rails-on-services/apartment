@@ -73,6 +73,11 @@ Apartment.configure do |config|
   # config.seed_after_create           = false
   # config.check_pending_migrations    = true
 
+  # == Background Jobs ======================================================
+
+  # Run every Active Job job in the tenant it was created in (replaces ros-apartment-activejob).
+  # config.active_job_tenant_propagation = true
+
   # == RBAC & Roles =========================================================
 
   # config.ddl_role                = nil   # e.g. :db_manager - the role all tenant DDL runs on

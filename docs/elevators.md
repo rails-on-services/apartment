@@ -211,7 +211,7 @@ Different applications have different caching strategies (Redis, Memcached, Rail
 
 **Important**: Elevators only affect web requests. Background jobs need separate tenant handling.
 
-**Solution**: Job frameworks must capture and restore tenant (apartment-sidekiq gem).
+**Solution**: Carry the tenant on the job. Turn on `config.active_job_tenant_propagation` for Active Job jobs, and run `rails generate apartment:sidekiq` for native Sidekiq jobs. See [Background Workers](../README.md#background-workers).
 
 **Why separate?**: Jobs aren't HTTP requests. No Rack middleware involved.
 

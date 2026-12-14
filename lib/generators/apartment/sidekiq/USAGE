@@ -1,0 +1,11 @@
+Description:
+  Writes config/initializers/apartment_sidekiq.rb: a Sidekiq client and server
+  middleware pair that runs each native Sidekiq job in the tenant it was pushed
+  from. The file is yours to edit. Re-run the generator to apply a later
+  version of the template.
+
+  Active Job jobs are covered by config.active_job_tenant_propagation instead;
+  with that setting off, this middleware handles them too.
+
+Example:
+  `rails generate apartment:sidekiq`
