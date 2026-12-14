@@ -88,6 +88,7 @@ jobs:
       CI: true
       RAILS_ENV: test
       DATABASE_ENGINE: postgresql
+      ACTIVE_JOB_REQUIRED: '1'
       # request_lifecycle_spec skips if the dummy app or rack-test fails to
       # load. This flag turns that skip into a hard failure here, where the
       # spec must run — it silently skipped in CI for months otherwise.
@@ -200,6 +201,7 @@ jobs:
       CI: true
       RAILS_ENV: test
       DATABASE_ENGINE: mysql
+      ACTIVE_JOB_REQUIRED: '1'
     services:
       mysql:
         image: mysql:8.4
@@ -275,6 +277,7 @@ jobs:
       CI: true
       RAILS_ENV: test
       DATABASE_ENGINE: sqlite
+      ACTIVE_JOB_REQUIRED: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: ruby/setup-ruby@v1

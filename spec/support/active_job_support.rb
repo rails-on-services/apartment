@@ -1,13 +1,16 @@
 # frozen_string_literal: true
 
-# Reproduces, without booting a Rails::Application, the two hooks a booted
-# Rails 8.1 application installs around every Active Job run:
+# Reproduces, without booting a Rails::Application, what a booted Rails 8.1
+# application wires around Active Job:
 #
 # - activejob's railtie, initializer "active_job.set_reloader_hook", wraps
 #   ActiveJob::Base.execute in app.reloader.wrap;
 # - activesupport's railtie, initializer "active_support.reset_execution_context",
 #   pushes the execution context when the executor runs, and clears every
-#   CurrentAttributes instance and pops the context when it completes.
+#   CurrentAttributes instance and pops the context when it completes;
+# - activejob's railtie, initializer "active_job.enqueue_after_transaction_commit",
+#   includes EnqueueAfterTransactionCommit once Active Record loads, without
+#   which enqueue_after_transaction_commit never defers a job.
 #
 # Outside a Rails test case ExecutionContext.nestable is false, so the push
 # discards the caller's CurrentAttributes instead of stacking them: this is the
@@ -35,6 +38,8 @@ module ActiveJobSupport
 
         self.queue_adapter = :test
         self.logger = Logger.new(nil)
+        job_base = self
+        ActiveSupport.on_load(:active_record) { job_base.include(::ActiveJob::EnqueueAfterTransactionCommit) }
       end
       ::ActiveJob::Callbacks.singleton_class.set_callback(:execute, :around, prepend: true) do |_, inner|
         RELOADER.wrap { inner.call }
