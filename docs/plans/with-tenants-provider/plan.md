@@ -43,7 +43,7 @@ Accepted shapes for `source`:
 
 ## Mechanism
 
-`Current.tenant_override` lives on `Apartment::Current` (`ActiveSupport::CurrentAttributes`). Fiber-safe, auto-reset per Rails request, propagates through ActiveJob — strict upgrade over the `Thread.current` sketch in the issue body.
+`Current.tenant_override` lives on `Apartment::Current` (`ActiveSupport::CurrentAttributes`). Fiber-safe, auto-reset per Rails request (not carried into jobs; see `docs/designs/job-tenant-propagation.md`) — strict upgrade over the `Thread.current` sketch in the issue body.
 
 ```ruby
 # lib/apartment/current.rb
