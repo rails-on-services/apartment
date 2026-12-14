@@ -29,7 +29,7 @@ module Apartment
                   :ddl_role, :tenant_privilege_policy, :schema_cache_per_tenant, :check_pending_migrations,
                   :auto_migrate_tenants,
                   :force_separate_pinned_pool, :test_fixture_cleanup, :reap_in_test,
-                  :heal_tainted_connections
+                  :heal_tainted_connections, :active_job_tenant_propagation
 
     def initialize # rubocop:disable Metrics/AbcSize
       @tenant_strategy = nil
@@ -76,6 +76,10 @@ module Apartment
       # PostgreSQL-only in effect. See docs/designs/transaction-taint-detection.md.
       @heal_tainted_connections = true
       @test_fixture_cleanup = true
+      # Run each Active Job job in the tenant it was created in. Off by default:
+      # it changes every job an app runs, mail and Active Storage included. See
+      # docs/designs/job-tenant-propagation.md and Railtie.wire_active_job!.
+      @active_job_tenant_propagation = false
     end
 
     def excluded_models=(list)
@@ -274,6 +278,12 @@ module Apartment
       unless [true, false].include?(@reap_in_test)
         raise(ConfigurationError,
               "reap_in_test must be true or false, got: #{@reap_in_test.inspect}")
+      end
+
+      unless [true, false].include?(@active_job_tenant_propagation)
+        raise(ConfigurationError,
+              'active_job_tenant_propagation must be true or false, ' \
+              "got: #{@active_job_tenant_propagation.inspect}")
       end
 
       unless [true, false].include?(@heal_tainted_connections)

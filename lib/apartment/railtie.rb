@@ -15,6 +15,11 @@ module Apartment
              'Set config.active_support.isolation_level = :fiber in your application config.'
       end
 
+      # Outside the NoDatabaseError rescue below: a boot without a database
+      # (db:create, assets:precompile) must not skip either.
+      Apartment::Railtie.check_job_companions!(Apartment.config)
+      Apartment::Railtie.wire_active_job! if Apartment.config.active_job_tenant_propagation
+
       begin
         Apartment.activate!
         Apartment.activate_sql_query_tags!
@@ -249,6 +254,42 @@ module Apartment
       level = app.config.active_support.isolation_level || ActiveSupport::IsolatedExecutionState.isolation_level
       level == :thread
     end
+
+    # Prepends the extension to ActiveJob::Base, which prepends its class-level
+    # half too (ActiveJobExtension.prepended). on_load runs the block at once
+    # when Active Job has already loaded, else when it loads, so the order the
+    # app requires things in does not matter, and an app without Active Job
+    # never loads it. See docs/designs/job-tenant-propagation.md.
+    def self.wire_active_job!
+      ActiveSupport.on_load(:active_job) { prepend(Apartment::Jobs::ActiveJobExtension) }
+    end
+
+    # Boot checks for the two companion gems the 4.x replacements deprecate.
+    # Raises only when ros-apartment-activejob is required and the setting is
+    # on, because both would then switch every Active Job job; every other case
+    # warns. "Required" is the companion's constant, since boot cannot see the
+    # include in the app's job class; "bundled" is Gem.loaded_specs, which also
+    # lists a gem declared require: false. Class method for testability.
+    def self.check_job_companions!(config, loaded_specs: Gem.loaded_specs)
+      activejob_required = defined?(::Apartment::ActiveJob)
+      raise(ConfigurationError, ACTIVEJOB_CONFLICT) if activejob_required && config.active_job_tenant_propagation
+
+      warn(ACTIVEJOB_DEPRECATION) if activejob_required || loaded_specs.key?('ros-apartment-activejob')
+      warn(SIDEKIQ_DEPRECATION) if loaded_specs.key?('ros-apartment-sidekiq')
+      nil
+    end
+
+    ACTIVEJOB_CONFLICT =
+      'ros-apartment-activejob is loaded and config.active_job_tenant_propagation is true, so both ' \
+      'would switch every Active Job job. The setting replaces the gem, which is deprecated on ' \
+      'ros-apartment 4.x (on 3.x keep using it): remove ros-apartment-activejob from the Gemfile.'
+    ACTIVEJOB_DEPRECATION =
+      '[Apartment] ros-apartment-activejob is deprecated on ros-apartment 4.x (on 3.x keep using it). ' \
+      'Set config.active_job_tenant_propagation = true and remove the gem from the Gemfile.'
+    SIDEKIQ_DEPRECATION =
+      '[Apartment] ros-apartment-sidekiq is deprecated on ros-apartment 4.x (on 3.x keep using it). ' \
+      'Run `rails generate apartment:sidekiq` and remove the gem from the Gemfile in the same deploy.'
+    private_constant :ACTIVEJOB_CONFLICT, :ACTIVEJOB_DEPRECATION, :SIDEKIQ_DEPRECATION
 
     # In test environments the reaper is more liability than asset: suites
     # are short, tenant counts low, memory pressure absent, and an eviction
