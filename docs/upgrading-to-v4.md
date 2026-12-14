@@ -369,7 +369,18 @@ The Railtie handles middleware insertion and ordering automatically.
 
 ### Step 5: Update Background Jobs
 
-Block-scoped switching in workers:
+v4 keeps the tenant in `Apartment::Current`, which no job backend carries into a job on its own. Pick how your jobs get it:
+
+- **Active Job jobs:** set `config.active_job_tenant_propagation = true`. Each job then runs in the tenant that was current when it was created, on every backend, and its record arguments load from that tenant. This includes jobs Rails enqueues for you (`deliver_later`, Active Storage).
+- **Native Sidekiq jobs:** run `rails generate apartment:sidekiq` and commit the `config/initializers/apartment_sidekiq.rb` it writes. The file is yours to edit; re-run the generator to apply a later version of the template.
+
+**Leaving `ros-apartment-activejob`:** remove it from the Gemfile and turn the setting on. Jobs it queued carry the `"tenant"` key the setting reads, so they keep their tenant. Boot raises `Apartment::ConfigurationError` while the gem is still required with the setting on, because both would switch every job, and warns while it is only bundled or the setting is off.
+
+**Leaving `ros-apartment-sidekiq`:** run the generator in the same deploy that removes the gem, or drain the queue first, even when every job is an Active Job job. The companion kept the tenant only in Sidekiq's `"apartment"` key, which the generated middleware reads and the Active Job setting does not, so its queued jobs would otherwise run with no tenant. The generated file raises on load while the gem is loaded.
+
+**Remove `Sidekiq::CurrentAttributes.persist("Apartment::Current")`** if you added it to work around v4. Sidekiq restores those attributes by assignment, which bypasses `Tenant.switch` (no `:switch` callbacks, no `tenant=` log tag, no strict-mode guard), carries `migrating` and `tenant_override` into every job, and makes the Active Job setting see the job as already in its tenant, so it skips the switch and its callbacks.
+
+Passing the tenant and switching inside `perform` still works, and is what an app that uses neither option needs:
 
 ```ruby
 # Sidekiq
@@ -393,7 +404,7 @@ class TenantJob < ApplicationJob
 end
 ```
 
-If you have a Sidekiq middleware that wraps all jobs in a tenant switch, update it to use the block form as well.
+With this pattern, pass record IDs and load the records inside the switch: Active Job loads record arguments before `perform` runs, so a record passed as an argument loads before the switch, in the default tenant under a backend. If you have a Sidekiq middleware that wraps all jobs in a tenant switch, update it to use the block form as well.
 
 ### Step 6: Update Tests
 
