@@ -57,9 +57,14 @@ module Apartment
         super.merge('tenant' => @apartment_tenant)
       end
 
+      # A payload without the key was queued before the extension ran, so the
+      # job keeps what initialize captured: the tenant the backend is running
+      # it in, which ros-apartment-sidekiq's middleware has already switched to
+      # for its jobs, and none elsewhere. perform_now then has nothing to
+      # switch, and a retry carries that tenant in the key.
       def deserialize(job_data)
         super
-        @apartment_tenant = job_data['tenant']
+        @apartment_tenant = job_data['tenant'] if job_data.key?('tenant')
       end
 
       # perform_now runs after Rails has started the executor and before it

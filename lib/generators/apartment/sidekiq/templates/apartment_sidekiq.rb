@@ -26,17 +26,35 @@ module ApartmentSidekiq
     ActiveJob::QueueAdapters::SidekiqAdapter::JobWrapper
   ].freeze
 
+  # The serialized Active Job job inside a Sidekiq job, when its payload
+  # carries "tenant": the extension writes the key on every job it serializes,
+  # nil included, and ros-apartment-activejob wrote it before. Active Job is
+  # recognised by the wrapper class, not by "wrapped": native jobs can set
+  # "wrapped" too, so the Web UI shows an inner class.
+  def self.active_job_tenant_payload(job)
+    return unless ACTIVE_JOB_WRAPPERS.include?(job['class'])
+
+    payload = job['args']&.first
+    payload if payload.is_a?(Hash) && payload.key?('tenant')
+  end
+
   # Stamps every job, Active Job jobs included and whatever
   # config.active_job_tenant_propagation says, so that during a rolling deploy
   # a worker still running ros-apartment-sidekiq finds the tenant on jobs that
-  # upgraded processes push. A job pushed outside any tenant gets no key, and a
-  # key the job already carries is kept.
+  # upgraded processes push. An Active Job job is stamped with the tenant its
+  # payload captured when it was created, since Rails can push it after that
+  # tenant's switch has exited (enqueue_after_transaction_commit); any other
+  # job with the tenant current at the push. A job with no tenant gets no key,
+  # and a key the job already carries is kept.
   class ClientMiddleware
     include Sidekiq::ClientMiddleware
 
     def call(_job_class, job, _queue, _redis_pool)
-      tenant = Apartment::Current.tenant
-      job['apartment'] = tenant.to_s unless tenant.nil? || job.key?('apartment')
+      unless job.key?('apartment')
+        payload = ApartmentSidekiq.active_job_tenant_payload(job)
+        tenant = payload ? payload['tenant'] : Apartment::Current.tenant
+        job['apartment'] = tenant.to_s unless tenant.nil?
+      end
       yield
     end
   end
@@ -58,18 +76,13 @@ module ApartmentSidekiq
 
     private
 
-    # The extension writes "tenant" into every Active Job payload it serializes,
-    # nil included, so the key's presence means the extension will switch. A
-    # payload without it was queued by ros-apartment-sidekiq, which kept the
-    # tenant only in "apartment". Active Job is recognised by the wrapper class,
-    # not by "wrapped": native jobs can set "wrapped" too, so the Web UI shows an
-    # inner class.
+    # With the setting on, a payload carrying "tenant" means the extension
+    # will switch. A payload without it was queued by ros-apartment-sidekiq,
+    # which kept the tenant only in "apartment".
     def active_job_owns?(job)
       return false unless Apartment.config&.active_job_tenant_propagation
-      return false unless ACTIVE_JOB_WRAPPERS.include?(job['class'])
 
-      payload = job['args']&.first
-      payload.is_a?(Hash) && payload.key?('tenant')
+      !ApartmentSidekiq.active_job_tenant_payload(job).nil?
     end
   end
 end

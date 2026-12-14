@@ -201,19 +201,63 @@ RSpec.describe(Apartment::SidekiqGenerator) do
         expect(job['apartment']).to(eq('globex'))
       end
 
-      it 'stamps an Active Job wrapper job with the setting on' do
-        configure(propagation: true)
-        job = { 'class' => 'Sidekiq::ActiveJob::Wrapper', 'args' => [{ 'tenant' => 'acme' }] }
+      # Rails can push an Active Job job after its tenant's switch has exited
+      # (enqueue_after_transaction_commit), and a worker still on
+      # ros-apartment-sidekiq reads only "apartment", so the stamp is the tenant
+      # the job's payload captured when it was created.
+      describe 'an Active Job job' do
+        def active_job(wrapper: 'Sidekiq::ActiveJob::Wrapper', **payload)
+          { 'class' => wrapper, 'args' => [{ 'job_class' => 'SomeJob' }.merge(payload.transform_keys(&:to_s))] }
+        end
 
-        Apartment::Tenant.switch('acme') { push(job, job_class: 'Sidekiq::ActiveJob::Wrapper') }
+        [true, false].each do |propagation|
+          it "stamps its payload's tenant, not the current one, with the setting #{propagation ? 'on' : 'off'}" do
+            configure(propagation: propagation)
+            job = active_job(tenant: 'acme')
 
-        expect(job['apartment']).to(eq('acme'))
+            Apartment::Tenant.switch('globex') { push(job, job_class: job['class']) }
+
+            expect(job['apartment']).to(eq('acme'))
+          end
+        end
+
+        it 'stamps the captured tenant when pushed outside any tenant' do
+          job = active_job(tenant: 'acme')
+
+          push(job, job_class: job['class'])
+
+          expect(job['apartment']).to(eq('acme'))
+        end
+
+        it "stamps the captured tenant under Rails' former wrapper name" do
+          job = active_job(wrapper: 'ActiveJob::QueueAdapters::SidekiqAdapter::JobWrapper', tenant: 'acme')
+
+          Apartment::Tenant.switch('globex') { push(job, job_class: job['class']) }
+
+          expect(job['apartment']).to(eq('acme'))
+        end
+
+        it 'adds no key when its payload captured no tenant, though pushed inside one' do
+          job = active_job(tenant: nil)
+
+          Apartment::Tenant.switch('acme') { push(job, job_class: job['class']) }
+
+          expect(job).not_to(have_key('apartment'))
+        end
+
+        it "stamps the current tenant when its payload has no 'tenant'" do
+          job = active_job
+
+          Apartment::Tenant.switch('acme') { push(job, job_class: job['class']) }
+
+          expect(job['apartment']).to(eq('acme'))
+        end
       end
 
-      it 'stamps an Active Job wrapper job with the setting off' do
-        job = { 'class' => 'Sidekiq::ActiveJob::Wrapper', 'args' => [{ 'tenant' => 'acme' }] }
+      it "stamps a native job with the current tenant, though its first argument carries 'tenant'" do
+        job = { 'class' => 'SomeJob', 'args' => [{ 'tenant' => 'globex' }] }
 
-        Apartment::Tenant.switch('acme') { push(job, job_class: 'Sidekiq::ActiveJob::Wrapper') }
+        Apartment::Tenant.switch('acme') { push(job) }
 
         expect(job['apartment']).to(eq('acme'))
       end

@@ -30,9 +30,19 @@ module ActiveJobSupport
   RELOADER = Class.new(ActiveSupport::Reloader).tap { |reloader| reloader.executor = EXECUTOR }
 
   class << self
+    # Installs for the rest of the process: a prepended module cannot be
+    # removed, so there is no teardown. Every in-process spec that loads Active
+    # Job installs this; a spec that needs Active Job without the extension
+    # boots a subprocess, as railtie_spec's job wiring examples do. The flag,
+    # rather than checking ActiveJob::Base's ancestors, keeps an extension
+    # prepended by something else from skipping the adapter and executor setup.
     def install!
-      return if ::ActiveJob::Base <= Apartment::Jobs::ActiveJobExtension
+      return if @installed
 
+      @installed = true
+      # Defines ActiveJob::Callbacks, used below; requiring 'active_job' only
+      # autoloads Base. Its load hook then runs the on_load block at once.
+      require('active_job/base')
       ActiveSupport.on_load(:active_job) do
         prepend(Apartment::Jobs::ActiveJobExtension)
 

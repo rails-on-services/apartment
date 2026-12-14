@@ -78,10 +78,12 @@ if active_job_loaded
         expect(job.serialize['tenant']).to(eq('acme'))
       end
 
-      it 'reads a payload without the key as nil' do
+      it 'reads a payload without the key as the tenant it is deserialized in' do
         payload = created_in('acme').serialize.except('tenant')
 
         expect(ActiveJob::Base.deserialize(payload).serialize['tenant']).to(be_nil)
+        expect(Apartment::Tenant.switch('globex') { ActiveJob::Base.deserialize(payload) }.serialize['tenant'])
+          .to(eq('globex'))
       end
 
       it 'captures at creation for perform_all_later' do
@@ -187,22 +189,39 @@ if active_job_loaded
         expect(seen).to(eq(['acme']))
       end
 
-      it 're-enqueues a retried job with its tenant' do
-        retry_class = stub_const('RetrySpecJob', Class.new(job_class) do
-          retry_on RuntimeError, wait: 0, attempts: 2
+      describe 'retries' do
+        let(:retry_class) do
+          stub_const('RetrySpecJob', Class.new(job_class) do
+            retry_on RuntimeError, wait: 0, attempts: 2
 
-          def perform
-            super
-            raise('first attempt fails') if executions == 1
-          end
-        end)
+            def perform
+              super
+              raise('first attempt fails') if executions == 1
+            end
+          end)
+        end
 
-        ActiveJob::Base.execute(created_in('acme', retry_class).serialize)
-        retried = ActiveJobSupport.enqueued_jobs.sole
-        ActiveJob::Base.execute(retried)
+        it 're-enqueues a retried job with its tenant' do
+          ActiveJob::Base.execute(created_in('acme', retry_class).serialize)
+          retried = ActiveJobSupport.enqueued_jobs.sole
+          ActiveJob::Base.execute(retried)
 
-        expect(retried['tenant']).to(eq('acme'))
-        expect(seen).to(eq(%w[acme acme]))
+          expect(retried['tenant']).to(eq('acme'))
+          expect(seen).to(eq(%w[acme acme]))
+        end
+
+        # A payload without the key was queued before the extension: by
+        # ros-apartment-sidekiq, whose server middleware has switched by the
+        # time the backend's executor runs the job. The retry must carry that
+        # tenant, or the extension would own it with nil and run it in none.
+        it "re-enqueues a retry of a payload without 'tenant' with the tenant it ran in" do
+          payload = retry_class.new.serialize.except('tenant')
+
+          ActiveJobSupport.executor.wrap { Apartment::Tenant.switch('acme') { ActiveJob::Base.execute(payload) } }
+
+          expect(ActiveJobSupport.enqueued_jobs.sole['tenant']).to(eq('acme'))
+          expect(seen).to(eq(['acme']))
+        end
       end
 
       it 'does not leave its tenant behind when the job raises' do
