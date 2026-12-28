@@ -69,6 +69,23 @@ RSpec.describe(Apartment::SidekiqGenerator) do
       expect(shell_output.string).to(include('Remove ros-apartment-sidekiq from your Gemfile'))
     end
 
+    it 'says to remove the original apartment-sidekiq when it is bundled' do
+      bundled = Gem.loaded_specs.merge('apartment-sidekiq' => instance_double(Gem::Specification))
+      allow(Gem).to(receive(:loaded_specs).and_return(bundled))
+
+      generate
+
+      expect(shell_output.string).to(include('Remove apartment-sidekiq from your Gemfile'))
+    end
+
+    it 'says to remove a fork under another gem name that defines Apartment::Sidekiq' do
+      stub_const('Apartment::Sidekiq', Module.new)
+
+      generate
+
+      expect(shell_output.string).to(include('Remove the gem that defines Apartment::Sidekiq from your Gemfile'))
+    end
+
     it 'does not mention ros-apartment-sidekiq when it is not bundled' do
       generate
 

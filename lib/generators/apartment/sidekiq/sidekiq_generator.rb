@@ -11,8 +11,9 @@ module Apartment
     end
 
     def show_follow_up
-      if Gem.loaded_specs.key?('ros-apartment-sidekiq')
-        say('Remove ros-apartment-sidekiq from your Gemfile in this same deploy: ' \
+      companion = Apartment::Jobs.sidekiq_companion
+      if companion
+        say("Remove #{companion} from your Gemfile in this same deploy: " \
             'config/initializers/apartment_sidekiq.rb raises while it is loaded, ' \
             'because both would switch every job.')
       end

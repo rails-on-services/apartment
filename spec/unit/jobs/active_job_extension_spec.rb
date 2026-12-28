@@ -224,6 +224,28 @@ if active_job_loaded
         end
       end
 
+      # A resume re-enqueues the running instance (Continuable#resume_job calls
+      # retry_job), so the captured tenant is serialized again with the cursor.
+      it 'resumes an interrupted continuation in its tenant' do
+        log = seen
+        continuable_class = stub_const('ContinuableSpecJob', Class.new(job_class) do
+          include ActiveJob::Continuable
+
+          define_method(:perform) do
+            step(:first) { log << [:first, Apartment::Current.tenant] }
+            interrupt!(reason: :test) if resumptions.zero?
+            step(:second) { log << [:second, Apartment::Current.tenant] }
+          end
+        end)
+
+        ActiveJob::Base.execute(created_in('acme', continuable_class).serialize)
+        resumed = ActiveJobSupport.enqueued_jobs.sole
+        ActiveJob::Base.execute(resumed)
+
+        expect(resumed).to(include('tenant' => 'acme', 'resumptions' => 0))
+        expect(seen).to(eq([[:first, 'acme'], [:second, 'acme']]))
+      end
+
       it 'does not leave its tenant behind when the job raises' do
         failing_class = stub_const('FailingSpecJob', Class.new(job_class) do
           def perform = raise('job failed')

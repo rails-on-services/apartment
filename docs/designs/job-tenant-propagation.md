@@ -123,11 +123,11 @@ Status: approved; built in #545. Living doc, updated in place as the feature lan
 | `ros-apartment-activejob` required | on | Raise `ConfigurationError`: two owners for every job that includes it |
 | `ros-apartment-activejob` required | off | Warn: deprecated on 4.x; set the setting, remove the gem |
 | `ros-apartment-activejob` bundled, not required | either | Warn, as above |
-| `ros-apartment-sidekiq` bundled | either | Warn: deprecated on 4.x; run the generator, remove the gem |
+| `ros-apartment-sidekiq` or `apartment-sidekiq` bundled, or `Apartment::Sidekiq` defined | either | Warn: deprecated on 4.x; run the generator, remove the gem |
 
 **Why raise in one case and warn in the others.** With the setting on and the companion's module in an `ApplicationJob`, both switch every Active Job job. That state only exists after someone deliberately turned the setting on, and the fix is one Gemfile line. `ros-apartment-sidekiq` 1.2.0 still works on v4 for native jobs (except under strict mode), so removing it is the user's call; its `ros-apartment >= 1.0` requirement has no upper bound, which is why core, not a new companion release, has to say something. Running it beside the generated middleware is the two-owner case for Sidekiq, and the generated file refuses that itself ([Sidekiq generator](#sidekiq-generator)).
 
-**Detection.** "Bundled" is `Gem.loaded_specs` by gem name, which includes a gem declared `require: false`, so it only ever warns. "Required" is `defined?(::Apartment::ActiveJob)`, checked in `after_initialize`, after Bundler has required the Gemfile. The companion installs itself by an `include` in the app's job class, which boot cannot see without loading that class, so a required companion is the closest sound signal; raising on one that no job includes costs the user the same one-line fix.
+**Detection.** "Bundled" is `Gem.loaded_specs` by gem name, which includes a gem declared `require: false`, so it only ever warns. "Required" is `defined?(::Apartment::ActiveJob)`, checked in `after_initialize`, after Bundler has required the Gemfile. The companion installs itself by an `include` in the app's job class, which boot cannot see without loading that class, so a required companion is the closest sound signal; raising on one that no job includes costs the user the same one-line fix. The Sidekiq companion is any gem in that family: `ros-apartment-sidekiq`, the original `apartment-sidekiq`, or a fork of either under its own name. All of them define `Apartment::Sidekiq` and use the `"apartment"` payload key, so everything this doc says about `ros-apartment-sidekiq` covers them. `Apartment::Jobs.sidekiq_companion` checks both gem names and the constant, for the boot check and the generator alike, so neither misses a gem the generated file would raise on.
 
 ## Sidekiq generator
 
@@ -143,6 +143,8 @@ Status: approved; built in #545. Living doc, updated in place as the feature lan
 - **Otherwise act on `"apartment"`:** no key or nil, run unchanged; the default tenant, `with_default_tenant`; otherwise `Tenant.switch`. That covers native jobs, every job with the setting off (as the companion did), and Active Job jobs queued by `ros-apartment-sidekiq` before the swap, whose tenant lives only in Sidekiq's job hash, where Active Job's `deserialize` never looks. The extension then reads no `"tenant"`, runs the job unchanged inside the middleware's tenant, and keeps that tenant for a retry.
 
 **`"apartment"` is the companion's key**, so jobs move between the companion and the generated middleware in both directions during a deploy. An app that used `ros-apartment-sidekiq` with Active Job on Sidekiq therefore adds the generated middleware in the same deploy that removes the companion, or drains its queue first, even when it has no native jobs; the companion's boot warning already points at the generator.
+
+**A deploy that mixes the setting is safe in both directions**, as long as every worker has the generated file. A worker with the setting off acts on `"apartment"`, which the client stamps whatever the setting; a worker with it on receives jobs from processes that had it off with no `"tenant"` key, so it acts on `"apartment"` too.
 
 **The generated file raises when `ros-apartment-sidekiq` is loaded** (`defined?(::Apartment::Sidekiq)`): both pairs would stamp and switch every job, the Sidekiq form of the two-owner case core raises on for Active Job.
 
@@ -172,7 +174,7 @@ Status: approved; built in #545. Living doc, updated in place as the feature lan
 - **Paths:** `perform_enqueued_jobs` with and without a block, inline `perform_now` inside a different tenant.
 - **Caller restore through `execute`** (`ActiveJob::Base.execute(job.serialize)` outside an executor): a job whose tenant differs from the caller's, matches it, is the default, and is nil; each leaves the caller's four `Current` attributes as they were, including a non-nil `tenant_override`, and a `:switch` callback that records the tenant it entered sees the caller's tenant re-entered after the job.
 - **Deferred enqueue:** `perform_all_later` from inside a switch that exits before the push. `enqueue_after_transaction_commit` needs a real transaction, so it is an integration example.
-- **Retries:** `retry_on` re-enqueues with the captured tenant.
+- **Retries and continuations:** `retry_on`, and an interrupted `ActiveJob::Continuable` job's resume, re-enqueue with the captured tenant.
 - **Strict mode:** jobs captured with nil and with the default both run without raising.
 - **Old payloads:** a companion payload with `"tenant" => "<default name>"` and one with a real tenant.
 - **Wiring:** setting off, `ActiveJob::Base` is untouched; on, prepended once; each boot-check row, including a companion that is bundled but not required (warns, does not raise).
@@ -187,7 +189,7 @@ Status: approved; built in #545. Living doc, updated in place as the feature lan
 
 - **A job whose tenant was deleted** fails with the adapter's error and is retried by the backend (acts_as_tenant reported 25 Sidekiq retries over three weeks for the same case). Follow-up: raise a typed error the job's own `discard_on`/`retry_on` can handle, as acts_as_tenant 2.3.0 does (`TenantNotFound < ActiveJob::DeserializationError`). Two constraints for that work. It must be raised inside `perform_now`'s rescue scope, or the job's handlers never see it. And it should reuse the elevator's positive classification (`failsafe_error_classes` and `tenant_container_gone?`) rather than pre-check `Tenant.valid?`, whose miss-triggered rebuild is rate-limited to once per 5 s, so a tenant created in another process seconds earlier can read as missing.
 - **PostgreSQL with `public` in `persistent_schemas`:** a dropped tenant's job resolves tables through `public` instead of failing. Pre-existing for any code that switches into a dropped tenant; not made worse here.
-- **Rails 8.2's `ActiveJob::Attributes`** (main only today) would let the extension declare `attribute :tenant` instead of overriding `serialize` and `deserialize`, and survive continuation resumes. Revisit when 8.2 enters the support matrix.
+- **Rails 8.2's `ActiveJob::Attributes`** (main only today) would let the extension declare `attribute :tenant` instead of overriding `serialize` and `deserialize`. The overrides already survive a continuation resume, which re-enqueues the same job instance. Revisit when 8.2 enters the support matrix.
 
 ## Decided here, and left to the builder
 

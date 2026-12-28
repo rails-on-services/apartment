@@ -270,6 +270,19 @@ if railtie_loaded
           .to(output(include('ros-apartment-sidekiq', 'deprecated', 'rails generate apartment:sidekiq')).to_stderr)
       end
 
+      # The original gem and its forks share ros-apartment-sidekiq's constant and
+      # payload key, and the generated file refuses to load beside any of them.
+      it 'warns when the original apartment-sidekiq is bundled' do
+        expect { check({ 'apartment-sidekiq' => instance_double(Gem::Specification) }) }
+          .to(output(include('apartment-sidekiq', 'rails generate apartment:sidekiq')).to_stderr)
+      end
+
+      it 'warns when a fork under another gem name defines Apartment::Sidekiq' do
+        stub_const('Apartment::Sidekiq', Module.new)
+
+        expect { check({}) }.to(output(include('Apartment::Sidekiq', 'rails generate apartment:sidekiq')).to_stderr)
+      end
+
       it 'says nothing when neither companion is bundled' do
         expect { check({}, propagation: true) }.not_to(output.to_stderr)
       end

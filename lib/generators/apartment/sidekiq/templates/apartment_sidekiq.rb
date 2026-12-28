@@ -9,12 +9,14 @@
 # server middleware switches into it around the job. Written against Sidekiq
 # 7's middleware API (checked on sidekiq/sidekiq main at 4b64fff7).
 
-# ros-apartment-sidekiq registers its own pair under the same "apartment" key,
+# ros-apartment-sidekiq, the original apartment-sidekiq, and their forks define
+# Apartment::Sidekiq and register their own pair under the same "apartment" key,
 # so with both loaded every job would be stamped and switched twice.
 if defined?(Apartment::Sidekiq)
   raise(Apartment::ConfigurationError,
-        'ros-apartment-sidekiq is loaded beside config/initializers/apartment_sidekiq.rb. ' \
-        'Remove the gem from your Gemfile: this file replaces it on ros-apartment 4.x.')
+        'A Sidekiq companion gem (ros-apartment-sidekiq, apartment-sidekiq, or a fork that defines ' \
+        'Apartment::Sidekiq) is loaded beside config/initializers/apartment_sidekiq.rb. ' \
+        'Remove it from your Gemfile: this file replaces it on ros-apartment 4.x.')
 end
 
 module ApartmentSidekiq

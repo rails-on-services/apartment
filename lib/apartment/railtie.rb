@@ -275,7 +275,8 @@ module Apartment
       raise(ConfigurationError, ACTIVEJOB_CONFLICT) if activejob_required && config.active_job_tenant_propagation
 
       warn(ACTIVEJOB_DEPRECATION) if activejob_required || loaded_specs.key?('ros-apartment-activejob')
-      warn(SIDEKIQ_DEPRECATION) if loaded_specs.key?('ros-apartment-sidekiq')
+      sidekiq_companion = Apartment::Jobs.sidekiq_companion(loaded_specs)
+      warn(format(SIDEKIQ_DEPRECATION, companion: sidekiq_companion)) if sidekiq_companion
       nil
     end
 
@@ -287,7 +288,7 @@ module Apartment
       '[Apartment] ros-apartment-activejob is deprecated on ros-apartment 4.x (on 3.x keep using it). ' \
       'Set config.active_job_tenant_propagation = true and remove the gem from the Gemfile.'
     SIDEKIQ_DEPRECATION =
-      '[Apartment] ros-apartment-sidekiq is deprecated on ros-apartment 4.x (on 3.x keep using it). ' \
+      '[Apartment] %<companion>s is deprecated on ros-apartment 4.x (on 3.x keep using it). ' \
       'Run `rails generate apartment:sidekiq` and remove the gem from the Gemfile in the same deploy.'
     private_constant :ACTIVEJOB_CONFLICT, :ACTIVEJOB_DEPRECATION, :SIDEKIQ_DEPRECATION
 
