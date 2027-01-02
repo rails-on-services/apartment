@@ -31,6 +31,7 @@ RSpec.describe(Apartment::Config) do
     it { expect(config.force_separate_pinned_pool).to(be(false)) }
     it { expect(config.test_fixture_cleanup).to(be(true)) }
     it { expect(config.reap_in_test).to(be(false)) }
+    it { expect(config.active_job_tenant_propagation).to(be(false)) }
     it { expect(config.default_tenant_switch_allowed).to(be(true)) }
     it { expect(config.heal_tainted_connections).to(be(true)) }
   end
@@ -330,6 +331,14 @@ RSpec.describe(Apartment::Config) do
       config.tenants_provider = -> { [] }
       config.heal_tainted_connections = false
       expect { config.validate! }.not_to(raise_error)
+    end
+
+    it 'raises when active_job_tenant_propagation is not a boolean' do
+      config.tenant_strategy = :schema
+      config.tenants_provider = -> { [] }
+      config.active_job_tenant_propagation = 'yes'
+      expect { config.validate! }
+        .to(raise_error(Apartment::ConfigurationError, /active_job_tenant_propagation must be true or false/))
     end
 
     it 'accepts reap_in_test = true' do
