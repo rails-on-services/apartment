@@ -72,6 +72,11 @@ RSpec.describe(Apartment::InstallGenerator) do
       expect(content).to(include('config.elevator'))
       expect(content).to(include('elevator_options'))
     end
+
+    it 'lists the Active Job setting, commented out' do
+      content = File.read(initializer_path)
+      expect(content).to(include('# config.active_job_tenant_propagation = true'))
+    end
   end
 
   describe 'binstub' do

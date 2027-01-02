@@ -426,6 +426,58 @@ RSpec.describe(Apartment::Tenant) do
 
       described_class.switch('tenant1') { nil }
     end
+
+    describe 'through restore_current' do
+      it 'do not run when nothing changed' do
+        described_class.restore_current(described_class.capture_current)
+
+        expect(log).to(be_empty)
+      end
+
+      it 'run when the tenant changed, re-entering it' do
+        snapshot = described_class.capture_current
+        Apartment::Current.tenant = 'tenant1'
+
+        described_class.restore_current(snapshot)
+
+        expect(log).to(eq([[:before, 'tenant1'], [:after, 'base']]))
+        expect(described_class.capture_current).to(eq(snapshot))
+      end
+
+      it 'do not run when only the other attributes changed, which are put back' do
+        snapshot = described_class.capture_current
+        Apartment::Current.tenant_override = %w[tenant1]
+        Apartment::Current.migrating = true
+
+        described_class.restore_current(snapshot)
+
+        expect(log).to(be_empty)
+        expect(described_class.capture_current).to(eq(snapshot))
+      end
+
+      it 'put the snapshot back when a callback raises' do
+        Apartment::Current.previous_tenant = 'tenant2'
+        snapshot = described_class.capture_current
+        Apartment::Current.tenant = 'tenant1'
+        Apartment::Current.previous_tenant = nil
+        callback_adapter_class.set_callback(:switch, :before) { raise('callback failed') }
+
+        expect { described_class.restore_current(snapshot) }.to(raise_error(RuntimeError, 'callback failed'))
+        expect(described_class.capture_current).to(eq(snapshot))
+      end
+    end
+  end
+
+  describe '.capture_current' do
+    it 'returns the four Current attributes' do
+      Apartment::Current.tenant = 'tenant1'
+      Apartment::Current.previous_tenant = 'tenant2'
+      Apartment::Current.tenant_override = %w[tenant1]
+      Apartment::Current.migrating = true
+
+      expect(described_class.capture_current)
+        .to(eq(tenant: 'tenant1', previous_tenant: 'tenant2', tenant_override: %w[tenant1], migrating: true))
+    end
   end
 
   describe '.reload_schema_cache!' do

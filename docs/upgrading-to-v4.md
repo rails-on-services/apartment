@@ -84,7 +84,7 @@ Apartment::Tenant.switch(tenant) { ... }
 
 `Tenant.valid?` is the check the elevator makes: the default tenant is always valid, and any other name goes to `tenant_validator`, which answers from `tenants_provider`, not from the database. A blank name is invalid rather than the default tenant, so code that passes `nil` to mean the default should pass `Apartment::Tenant.default_tenant`. While `tenants_provider` is failing, the built-in validator fails open (see [Elevator Tenant Validation](#elevator-tenant-validation)), so this guard lets any name through until the provider recovers. On 4.0.0.alpha15 and earlier, write that rule out: `tenant.to_s == Apartment::Tenant.default_tenant.to_s || Apartment.tenant_validator.call(tenant)`. With `config.tenant_validator = false` (see [Elevator Tenant Validation](#elevator-tenant-validation)) it accepts every name, so the guard checks nothing: the elevator that made it redundant for requests does not see jobs or rake tasks. Those callers then need their own check, such as `tenant.to_s == Apartment::Tenant.default_tenant.to_s || Apartment.config.tenants_provider.call.map(&:to_s).include?(tenant.to_s)` where listing the tenants is cheap enough. The same laziness affects code that switches into a tenant and then creates it: it works while nothing queries before `Tenant.create`, but a query there builds the tenant's pool against a schema that doesn't exist yet, and in development `check_pending_migrations` rejects that pool. Create the tenant first, or switch only around work that runs after the create.
 
-**Apps that wrap `Apartment::Tenant.switch`** (a module prepended onto `Apartment::Tenant.singleton_class`, to load per-tenant context or check the tenant exists) should move that code into a `:switch` callback: the v4 elevator enters a request's tenant without calling `switch`, so the wrapper no longer runs for requests. Callbacks run on every change of tenant, the elevator's included; see [Callbacks](../README.md#callbacks).
+**Apps that wrap `Apartment::Tenant.switch`** (a module prepended onto `Apartment::Tenant.singleton_class`, to load per-tenant context or check the tenant exists) should move that code into a `:switch` callback: the v4 elevator enters a request's tenant without calling `switch`, and `active_job_tenant_propagation` puts the caller's tenant back after an inline job without calling it, so the wrapper no longer runs for either. Callbacks run on every change of tenant, the elevator's included; see [Callbacks](../README.md#callbacks).
 
 ### New v4 predicates and guard (optional)
 
@@ -369,7 +369,18 @@ The Railtie handles middleware insertion and ordering automatically.
 
 ### Step 5: Update Background Jobs
 
-Block-scoped switching in workers:
+v4 keeps the tenant in `Apartment::Current`, which no job backend carries into a job on its own. Pick how your jobs get it:
+
+- **Active Job jobs:** set `config.active_job_tenant_propagation = true`. Each job then runs in the tenant that was current when it was created, on every backend, and its record arguments load from that tenant. This includes jobs Rails enqueues for you (`deliver_later`, Active Storage).
+- **Native Sidekiq jobs:** run `rails generate apartment:sidekiq` and commit the `config/initializers/apartment_sidekiq.rb` it writes. The file is yours to edit; re-run the generator to apply a later version of the template.
+
+**Leaving `ros-apartment-activejob`:** remove it from the Gemfile, remove `include Apartment::ActiveJob` from `ApplicationJob` and any other job class that has it (without the gem, the constant is undefined and the class fails to load), and turn the setting on. Jobs it queued carry the `"tenant"` key the setting reads, so they keep their tenant. Boot raises `Apartment::ConfigurationError` while the gem is still required with the setting on, because both would switch every job, and warns while it is only bundled or the setting is off.
+
+**Leaving `ros-apartment-sidekiq`** (or the original `apartment-sidekiq`, or a fork of it): run the generator in the same deploy that removes the gem, or drain the queue first, even when every job is an Active Job job. The companion kept the tenant only in Sidekiq's `"apartment"` key, which the generated middleware reads and the Active Job setting does not, so its queued jobs would otherwise run with no tenant. The generated file raises on load while the gem is loaded.
+
+**Remove `Sidekiq::CurrentAttributes.persist("Apartment::Current")`** if you added it to work around v4. Sidekiq restores those attributes by assignment, which bypasses `Tenant.switch` (no `:switch` callbacks, no `tenant=` log tag, no strict-mode guard), carries `migrating` and `tenant_override` into every job, and makes the Active Job setting see the job as already in its tenant, so it skips the switch and its callbacks.
+
+Passing the tenant and switching inside `perform` still works, and is what an app that uses neither option needs:
 
 ```ruby
 # Sidekiq
@@ -393,7 +404,7 @@ class TenantJob < ApplicationJob
 end
 ```
 
-If you have a Sidekiq middleware that wraps all jobs in a tenant switch, update it to use the block form as well.
+With this pattern, pass record IDs and load the records inside the switch: Active Job loads record arguments before `perform` runs, so a record passed as an argument loads before the switch, in the default tenant under a backend. If you have a Sidekiq middleware that wraps all jobs in a tenant switch, update it to use the block form as well.
 
 ### Step 6: Update Tests
 
